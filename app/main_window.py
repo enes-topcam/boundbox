@@ -2,7 +2,7 @@ import copy
 import os
 from pathlib import Path
 
-from PySide6.QtCore import QEvent, QSettings, QSize, Qt, QTimer
+from PySide6.QtCore import QEvent, QPoint, QSettings, QSize, Qt, QTimer
 from PySide6.QtGui import QActionGroup, QCursor, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QAbstractItemView, QAbstractSpinBox, QApplication, QComboBox, QFileDialog, QFrame, QHBoxLayout,
@@ -51,6 +51,7 @@ class MainWindow(QMainWindow):
         self.key_objects = []        # oluşturulan QShortcut'lar
         self.browse = None           # etikete göre gezinme: (sinif, attr, secenek) — A/D sadece onlarda gezer
         self.stats_open = set()      # istatistikte fotoğraf listesi açık olan satırlar
+        self.zoom_key = None         # yakın bakış: (sinif, attr, secenek) — fotoğrafta sadece o etiketin yeri
         self.stats_closed = set()    # istatistikte kapatılmış sınıf kartları
 
         # ---------- sesle seçim ----------
@@ -334,6 +335,16 @@ class MainWindow(QMainWindow):
         self.stats_tree.itemClicked.connect(self._on_stats_clicked)
         self.stats_tree.itemExpanded.connect(self._on_stats_expanded)
         self.stats_tree.itemCollapsed.connect(self._on_stats_collapsed)
+        # açık fotoğraf listesinde aşağı inince seçenek satırı (yakın bakış kutucuğuyla) üstte kalsın
+        self.stats_sticky = panel.StickyRow(self.stats_tree, self.stats_delegate)
+        self.stats_sticky.clicked.connect(self._on_sticky_clicked)
+        self._sticky_item = None
+        self._sticky_timer = QTimer(self)
+        self._sticky_timer.setSingleShot(True)
+        self._sticky_timer.setInterval(0)
+        self._sticky_timer.timeout.connect(self._update_sticky)
+        # kaydırırken hemen (aynı karede) güncellensin, yoksa satır bir an kaybolup sonra gelir
+        self.stats_tree.verticalScrollBar().valueChanged.connect(self._update_sticky)
         rl.addWidget(self.stats_tree, 2)
         self._refresh_panel_icons()
 
@@ -1049,6 +1060,7 @@ class MainWindow(QMainWindow):
         self.current_image = None
         self.memory = {"attr": {}}
         self.browse = None
+        self.zoom_key = None
         self.stats_open.clear()
         self.btn_browse.hide()
         self.sel = KeySelector(self.project)
@@ -1273,6 +1285,7 @@ class MainWindow(QMainWindow):
         self.current_image = img
         self.boxes = copy.deepcopy(self.project.get_boxes(name))
         self.canvas.set_image(img, self.boxes)
+        self._apply_zoom()
         self._update_title()
         self.refresh_box_list()
         self._mark_current_photo()
@@ -1612,6 +1625,7 @@ class MainWindow(QMainWindow):
         if self._want_scroll:
             self._want_scroll = False
             self._scroll_to_active()
+        self._sticky_timer.start()
 
     def _scroll_to_active(self):
         """Kısayolla / sesle seçilen etiket görünmüyorsa istatistik oraya kayar."""
@@ -1713,6 +1727,7 @@ class MainWindow(QMainWindow):
         for item in self._stats_items():
             if item.data(0, ROLE_KEY) in self.stats_open:
                 item.setExpanded(True)
+        self._mark_zoom()
         self._mark_current_photo(scroll=False)
         self.stats_tree.verticalScrollBar().setValue(scroll)
         if self.browse:
@@ -1721,6 +1736,11 @@ class MainWindow(QMainWindow):
 
     def _on_stats_clicked(self, item, _col):
         kind = item.data(0, W.ROLE_KIND)
+        if kind == "option" and item.data(0, W.ROLE_ZOOM) is not None and item.isExpanded():
+            pos = self.stats_tree.viewport().mapFromGlobal(QCursor.pos())
+            area = self.stats_delegate.zoom_rect(self.stats_tree.visualItemRect(item)).adjusted(-4, -4, 4, 4)
+            if area.contains(pos.toPointF()):
+                return self.toggle_zoom(item.data(0, ROLE_KEY))
         if item.data(0, W.ROLE_EXPANDABLE):
             pos = self.stats_tree.viewport().mapFromGlobal(QCursor.pos())
             area = self.stats_delegate.chevron_rect(kind, self.stats_tree.visualItemRect(item))
@@ -1804,6 +1824,8 @@ class MainWindow(QMainWindow):
         key = item.data(0, ROLE_KEY)
         if key:
             self.stats_open.discard(key)
+            if key == self.zoom_key:
+                self.toggle_zoom(key)
             if key == self.browse:
                 self.end_browse()
 
@@ -1856,9 +1878,90 @@ class MainWindow(QMainWindow):
             return
         self.browse = None
         self.btn_browse.hide()
+        if self.zoom_key:
+            self.zoom_key = None
+            self._mark_zoom()
+            self._apply_zoom()
         self._mark_current_photo(scroll=False)
         self._update_title()
         self.statusBar().showMessage("Etikete göre gezinme bitti — A / D tüm fotoğraflarda gezer.", 3000)
+
+    # ---------- yakın bakış (seçeneğin fotoğraf listesi açıkken okun yanındaki kutucuk) ----------
+    def toggle_zoom(self, key):
+        """Kutucuk: açıkken fotoğrafta sadece bu etiketin yeri (50 px payla) büyütülüp gösterilir.
+        Açılınca o etiketin fotoğraflarında gezinme de başlar — A / D ile hızlıca kontrol edilir."""
+        if not key:
+            return
+        if self.zoom_key == key:
+            self.zoom_key = None
+            self.statusBar().showMessage("Yakın bakış kapandı — fotoğrafın tamamı gösteriliyor.", 3000)
+        else:
+            self.zoom_key = key
+            if self.browse != key:
+                names = [n for n, _ in self._photos_for(key)]
+                if names:
+                    self.start_browse(key, self.current if self.current in names else names[0])
+            self.statusBar().showMessage(
+                f"Yakın bakış: '{self._browse_label(key)}' — sadece etiketin yeri gösteriliyor, "
+                "A / D ile hızlıca geç.", 6000)
+        self._mark_zoom()
+        self._apply_zoom()
+
+    def _mark_zoom(self):
+        """İstatistikte fotoğraf listesi olan seçeneklere yakın bakış kutucuğu koyar / işaretler."""
+        for item in self._stats_items():
+            key = item.data(0, ROLE_KEY)
+            if key and item.data(0, W.ROLE_KIND) == "option" and item.data(0, W.ROLE_EXPANDABLE):
+                item.setData(0, W.ROLE_ZOOM, key == self.zoom_key)
+        self.stats_sticky.update()
+
+    def _update_sticky(self):
+        """Ağacın tepesinde bir fotoğraf listesinin ortası varsa, o listenin seçenek satırını üste yapıştırır."""
+        tree = self.stats_tree
+        item = tree.itemAt(QPoint(20, 0))
+        if item is not None and item.data(0, ROLE_PHOTO):
+            owner = item.parent()
+        elif item is not None and item.isExpanded() and item.childCount()                 and tree.visualItemRect(item).top() < 0:
+            owner = item          # satırın üstü yukarı kaçmaya başladı: hemen yapışsın
+        else:
+            owner = None
+        if owner is None or owner.data(0, W.ROLE_KIND) != "option" or not owner.isExpanded():
+            self._sticky_item = None
+            self.stats_sticky.show_for(None, 0)
+            return
+        # listenin sonu gelince alttaki satır yapışkanı yukarı itsin
+        h = self.stats_delegate.row_height("option")
+        bottom = tree.visualItemRect(owner.child(owner.childCount() - 1)).bottom() + 1
+        self._sticky_item = owner
+        self.stats_sticky.show_for(tree.indexFromItem(owner), min(0, bottom - h))
+
+    def _on_sticky_clicked(self, area):
+        owner = self._sticky_item
+        if owner is None:
+            return
+        if area == "zoom":
+            self.toggle_zoom(owner.data(0, ROLE_KEY))
+        elif area == "chevron":
+            owner.setExpanded(False)
+            self.stats_tree.scrollToItem(owner)
+        else:
+            self.stats_tree.scrollToItem(owner, QAbstractItemView.ScrollHint.PositionAtTop)
+        self._sticky_timer.start()
+
+    def _zoom_rect(self, key, boxes):
+        """Bu etiketli kutuları kapsayan alan, her yandan 50 px pay ile (resim koordinatı) ya da None."""
+        cls, attr, val = key
+        hits = [b for b in boxes if b["sinif"] == cls and (
+            attr is None or (b.get("attributeler", {}).get(attr) or UNSET) == val)]
+        if not hits:
+            return None
+        pad = 50
+        return (min(min(b["x1"], b["x2"]) for b in hits) - pad, min(min(b["y1"], b["y2"]) for b in hits) - pad,
+                max(max(b["x1"], b["x2"]) for b in hits) + pad, max(max(b["y1"], b["y2"]) for b in hits) + pad)
+
+    def _apply_zoom(self):
+        rect = self._zoom_rect(self.zoom_key, self.boxes) if self.zoom_key and self.current_image else None
+        self.canvas.set_focus(rect, self._browse_label(self.zoom_key) if rect else "")
 
     def _browse_step(self, d):
         names = [n for n, _ in self._photos_for(self.browse)]

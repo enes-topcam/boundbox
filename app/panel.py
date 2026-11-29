@@ -5,11 +5,13 @@ main_window'da. Burada sadece görünüm ve tıklanan yerin hangi düğme olduğ
 """
 from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen
-from PySide6.QtWidgets import QBoxLayout, QFrame, QHBoxLayout, QLabel, QStyle, QStyledItemDelegate, QWidget
+from PySide6.QtCore import QPersistentModelIndex
+from PySide6.QtWidgets import (QBoxLayout, QFrame, QHBoxLayout, QLabel, QStyle, QStyledItemDelegate,
+                               QStyleOptionViewItem, QToolTip, QWidget)
 
 from . import icons, theme
 from .widgets import (ROLE_COUNT, ROLE_DOT, ROLE_EXPANDABLE, ROLE_KBD, ROLE_KIND, ROLE_PHOTOS,
-                      ROLE_SHARE, ROLE_STATE, draw_kbd, label)
+                      ROLE_SHARE, ROLE_STATE, ROLE_ZOOM, draw_kbd, label)
 
 def pretty(name: str) -> str:
     """Ekranda gösterilen ad: projede nasıl tanımlandıysa aynen (ör. 'yan_urun')."""
@@ -284,6 +286,47 @@ class StatsDelegate(QStyledItemDelegate):
             return QRectF(left + self.STRIPE, r.top(), 24, r.height())
         return QRectF()
 
+    ZOOM_BOX = 15
+
+    def has_zoom(self, index):
+        """Yakın bakış kutucuğu: seçeneğin fotoğraf listesi açıkken, okun sağında görünür."""
+        return index.data(ROLE_ZOOM) is not None and self.tree.isExpanded(index)
+
+    def zoom_rect(self, rect):
+        """Seçenek satırındaki yakın bakış kutucuğu (görünüm koordinatında)."""
+        r = QRectF(rect)
+        left = self._card_x(r)[0] + self.STRIPE
+        if self.compact:
+            x, cy = left + 8 + 16, r.top() + self.OPT_H / 2
+        else:
+            x, cy = left + 8 + 18, r.top() + 13
+        return QRectF(x, cy - self.ZOOM_BOX / 2, self.ZOOM_BOX, self.ZOOM_BOX)
+
+    def _paint_zoom(self, p, rect, on):
+        p.save()
+        if on:
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(theme.qc("accent"))
+            p.drawRoundedRect(rect, 4, 4)
+            s = 11
+            p.drawPixmap(int(rect.center().x() - s / 2), int(rect.center().y() - s / 2),
+                         _icon_pm("check", theme.c("surface"), s))
+        else:
+            p.setPen(QPen(theme.qc("ctl"), 1.3))
+            p.setBrush(theme.qc("surface"))
+            p.drawRoundedRect(rect.adjusted(0.65, 0.65, -0.65, -0.65), 4, 4)
+        p.restore()
+
+    def helpEvent(self, event, view, option, index):
+        if index.data(ROLE_KIND) == "option" and self.has_zoom(index) \
+                and self.zoom_rect(option.rect).adjusted(-3, -3, 3, 3).contains(QPointF(event.pos())):
+            from PySide6.QtWidgets import QToolTip
+            QToolTip.showText(event.globalPos(),
+                              "Yakın bakış: bu etiketli fotoğraflarda sadece etiketin yeri\n"
+                              "(50 px payla) büyütülüp gösterilir — A / D ile hızlıca kontrol et.", view)
+            return True
+        return super().helpEvent(event, view, option, index)
+
     def _right_cols(self, p_font_count, p_font_photo):
         cw = QFontMetrics(p_font_count).horizontalAdvance("0" * self.count_digits + " etiket")
         pw = QFontMetrics(p_font_photo).horizontalAdvance("0" * self.photo_digits + " foto")
@@ -489,6 +532,10 @@ class StatsDelegate(QStyledItemDelegate):
             chev = "chevron-down" if self.tree.isExpanded(index) else "chevron-right"
             p.drawPixmap(int(x), int(cy - 6), _icon_pm(chev, theme.c("dim"), 12))
         x += 16
+        if self.has_zoom(index):
+            b = self.ZOOM_BOX
+            self._paint_zoom(p, QRectF(x, cy - b / 2, b, b), bool(index.data(ROLE_ZOOM)))
+            x += b + 7
 
         # sağdan sola: "8 foto" | "8 etiket" | yüzde | çubuk (çubuk kalan yere göre kısalır)
         f_num = theme.ui_font(11.5, QFont.Weight.Bold)
@@ -581,6 +628,10 @@ class StatsDelegate(QStyledItemDelegate):
             chev = "chevron-down" if self.tree.isExpanded(index) else "chevron-right"
             p.drawPixmap(int(x), int(rect.top() + 6), _icon_pm(chev, theme.c("dim"), 14))
         x += 18
+        if self.has_zoom(index):
+            b = self.ZOOM_BOX
+            self._paint_zoom(p, QRectF(x, rect.top() + 13 - b / 2, b, b), bool(index.data(ROLE_ZOOM)))
+            x += b + 7
 
         f_count = theme.ui_font(12, QFont.Weight.Bold)
         f_photo = theme.ui_font(11)
@@ -651,3 +702,91 @@ class StatsDelegate(QStyledItemDelegate):
         w = rect.right() - 12 - cw - 8 - x
         p.drawText(QRectF(x, rect.top(), w, rect.height()), Qt.AlignmentFlag.AlignVCenter,
                    _elide(p, index.data(Qt.ItemDataRole.DisplayRole) or "", w))
+
+
+# =====================================================================
+#  Yapışkan satır: açık fotoğraf listesinde aşağı inince seçenek satırı üstte kalır
+# =====================================================================
+class StickyRow(QWidget):
+    """İstatistik ağacının üstüne yapışan seçenek satırı (ör. 'Mercimek' + yakın bakış kutucuğu).
+
+    Fotoğraf listesi uzunken aşağı kaydırınca satırın kendisi görünmez olur; bu kopya ağacın
+    tepesinde durur ki kutucuk kapatılabilsin / liste toplanabilsin. Çizimi ağacın delegesi yapar.
+    clicked: "zoom" (kutucuk), "chevron" (ok: listeyi kapat), "row" (satıra git)
+    """
+    clicked = Signal(str)
+
+    def __init__(self, tree, delegate):
+        # ağacın kendisinin çocuğu (viewport'un değil): kaydırırken içerikle beraber kaymasın, zıplamasın
+        super().__init__(tree)
+        self.tree = tree
+        self.delegate = delegate
+        self.index = QPersistentModelIndex()
+        self.hover = False
+        self.setMouseTracking(True)
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.hide()
+
+    def show_for(self, index, y):
+        """index: yapışacak seçenek satırı (geçersizse gizlenir); y: üst kenar (alttaki kart itince < 0)."""
+        if index is None or not index.isValid():
+            self.index = QPersistentModelIndex()
+            self.hide()
+            return
+        self.index = QPersistentModelIndex(index)
+        h = self.delegate.row_height("option")
+        vp = self.tree.viewport().geometry()
+        self.setGeometry(vp.left(), vp.top() + int(y), vp.width(), h + 4)
+        # viewport dışına (ağacın kenar boşluğuna) taşan kısım görünmesin
+        self.setMask(self.rect().intersected(vp.translated(-vp.left(), -vp.top() - int(y))))
+        self.show()
+        self.raise_()
+        self.update()
+
+    def _row_rect(self):
+        return QRectF(0, 0, self.width(), self.height() - 4).toRect()
+
+    def _area(self, pos):
+        r = self._row_rect()
+        if self.delegate.zoom_rect(r).adjusted(-4, -4, 4, 4).contains(pos):
+            return "zoom"
+        if self.delegate.chevron_rect("option", r).contains(pos):
+            return "chevron"
+        return "row"
+
+    def paintEvent(self, ev):
+        if not self.index.isValid():
+            return
+        p = QPainter(self)
+        opt = QStyleOptionViewItem()
+        opt.rect = self._row_rect()
+        opt.state = QStyle.StateFlag.State_Enabled
+        if self.hover:
+            opt.state |= QStyle.StateFlag.State_MouseOver
+        # altındaki satırlar görünmesin: önce zemin
+        p.fillRect(self._row_rect(), theme.qc("surface"))
+        self.delegate.paint(p, opt, self.tree.model().index(self.index.row(), 0, self.index.parent()))
+        # alt kenarda hafif gölge: üstte durduğu belli olsun
+        for k, a in ((0, 60), (1, 34), (2, 16), (3, 6)):
+            p.setPen(QColor(0, 0, 0, a))
+            y = self.height() - 4 + k
+            p.drawLine(4, y, self.width() - 4, y)
+        p.end()
+
+    def mouseMoveEvent(self, ev):
+        if not self.hover:
+            self.hover = True
+            self.update()
+        area = self._area(ev.position())
+        tips = {"zoom": "Yakın bakışı aç / kapat",
+                "chevron": "Fotoğraf listesini kapat",
+                "row": "Bu satıra git"}
+        QToolTip.showText(ev.globalPosition().toPoint(), tips[area], self)
+
+    def leaveEvent(self, ev):
+        self.hover = False
+        self.update()
+
+    def mouseReleaseEvent(self, ev):
+        if ev.button() == Qt.MouseButton.LeftButton and self.rect().contains(ev.position().toPoint()):
+            self.clicked.emit(self._area(ev.position()))

@@ -79,6 +79,8 @@ class Canvas(QWidget):
         self.edit_mod_name = "Shift"
         self.edit_mod = Qt.KeyboardModifier.ShiftModifier
         self._hint_text = None
+        self.focus = None          # yakın bakış: sadece bu bölge (resim koordinatı x1, y1, x2, y2) gösterilir
+        self.focus_label = ""
         # düzenleme tuşuna basınca / bırakınca imleç fare kımıldamadan da değişsin
         QApplication.instance().installEventFilter(self)
 
@@ -95,7 +97,24 @@ class Canvas(QWidget):
         self.armed = -1
         self.selected = -1
         self.hover = -1
+        self.focus = None
+        self.focus_label = ""
         self._place_empty_button()
+        self.fit()
+        self._emit_hint()
+
+    def set_focus(self, rect, label=""):
+        """Yakın bakış: resmin sadece bu bölgesi (x1, y1, x2, y2) büyütülüp gösterilir; None: tamamı."""
+        if self.image is None:
+            rect = None
+        if rect is not None:
+            x1, y1 = self._clamp_full(rect[0], rect[1])
+            x2, y2 = self._clamp_full(rect[2], rect[3])
+            rect = (x1, y1, x2, y2) if x2 - x1 >= 1 and y2 - y1 >= 1 else None
+        self.focus = rect
+        self.focus_label = label if rect is not None else ""
+        self.first = None
+        self.edit = None
         self.fit()
         self._emit_hint()
 
@@ -181,19 +200,27 @@ class Canvas(QWidget):
     def fit(self):
         self.fitted = True
         if self.image is not None:
+            x1, y1, x2, y2 = self._bounds()
             self.scale = self._fit_scale()
-            self.ox = (self.width() - self.image.width() * self.scale) / 2
-            self.oy = (self.height() - self.image.height() * self.scale) / 2
+            self.ox = (self.width() - (x2 - x1) * self.scale) / 2 - x1 * self.scale
+            self.oy = (self.height() - (y2 - y1) * self.scale) / 2 - y1 * self.scale
         self.update()
         self.zoomChanged.emit(round(self.scale * 100) if self.image is not None else 0)
 
     # ================================================================
     #  Koordinatlar
     # ================================================================
+    def _bounds(self):
+        """Gösterilen bölge (resim koordinatı): yakın bakışta odak, yoksa bütün resim."""
+        if self.focus is not None:
+            return self.focus
+        return 0.0, 0.0, float(self.image.width()), float(self.image.height())
+
     def _fit_scale(self):
+        x1, y1, x2, y2 = self._bounds()
         w = max(1, self.width() - 2 * EDGE_PAD)
         h = max(1, self.height() - 2 * EDGE_PAD)
-        return min(w / self.image.width(), h / self.image.height())
+        return min(w / (x2 - x1), h / (y2 - y1))
 
     def to_widget(self, x, y):
         return QPointF(self.ox + x * self.scale, self.oy + y * self.scale)
@@ -205,26 +232,35 @@ class Canvas(QWidget):
         """Resmin üstünde ya da kenarına EDGE_PAD kadar yakın mı (yakınsa kenara yapıştırılır)."""
         x, y = self.to_image(p)
         pad = EDGE_PAD / self.scale
-        return -pad <= x <= self.image.width() + pad and -pad <= y <= self.image.height() + pad
+        x1, y1, x2, y2 = self._bounds()
+        return x1 - pad <= x <= x2 + pad and y1 - pad <= y <= y2 + pad
 
     def _clamp(self, x, y):
+        """Gösterilen bölgenin içine yapıştırır (yakın bakışta görünmeyen yere kutu çizilmesin)."""
+        x1, y1, x2, y2 = self._bounds()
+        return min(max(x, x1), x2), min(max(y, y1), y2)
+
+    def _clamp_full(self, x, y):
         return (min(max(x, 0.0), float(self.image.width())),
                 min(max(y, 0.0), float(self.image.height())))
 
     def _clamp_offset(self):
         """Resmin ekrandan kaçmasını engeller (kenarlarda EDGE_PAD kadar boşluk kalabilir); küçükse ortalar."""
+        bx1, by1, bx2, by2 = self._bounds()
         for axis in ("x", "y"):
             view = self.width() if axis == "x" else self.height()
-            size = (self.image.width() if axis == "x" else self.image.height()) * self.scale
-            o = self.ox if axis == "x" else self.oy
+            start = bx1 if axis == "x" else by1
+            size = ((bx2 - bx1) if axis == "x" else (by2 - by1)) * self.scale
+            # gösterilen bölgenin sol / üst kenarının ekrandaki yeri
+            o = (self.ox if axis == "x" else self.oy) + start * self.scale
             if size + 2 * EDGE_PAD <= view:
                 o = (view - size) / 2
             else:
                 o = min(float(EDGE_PAD), max(view - size - EDGE_PAD, o))
             if axis == "x":
-                self.ox = o
+                self.ox = o - start * self.scale
             else:
-                self.oy = o
+                self.oy = o - start * self.scale
 
     def _box_at(self, p):
         x, y = self.to_image(p)
@@ -549,6 +585,21 @@ class Canvas(QWidget):
         p.setPen(QColor("#FFFFFF"))
         p.drawText(QRectF(x + pad + dot + gap, y, tw, th), Qt.AlignmentFlag.AlignVCenter, text)
 
+    def _draw_focus_chip(self, p):
+        """Sol üstte: yakın bakışta olduğumuzu ve hangi etikete bakıldığını gösterir."""
+        p.setFont(theme.ui_font(11, QFont.Weight.DemiBold))
+        fm = p.fontMetrics()
+        text = "Yakın bakış" + (f" · {self.focus_label}" if self.focus_label else "")
+        text = fm.elidedText(text, Qt.TextElideMode.ElideRight, max(40, self.width() - 40))
+        r = QRectF(10, 10, fm.horizontalAdvance(text) + 18, fm.height() + 8)
+        bg = QColor(theme.LABEL_BG)
+        bg.setAlpha(225)
+        p.setPen(QPen(QColor(255, 255, 255, 50), 1))
+        p.setBrush(bg)
+        p.drawRoundedRect(r, 6, 6)
+        p.setPen(QColor("#FFFFFF"))
+        p.drawText(r, Qt.AlignmentFlag.AlignCenter, text)
+
     def paintEvent(self, e):
         p = QPainter(self)
         p.fillRect(self.rect(), self._dot_brush())
@@ -562,13 +613,18 @@ class Canvas(QWidget):
             return
         # fotoğrafın altına hafif gölge
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        img_rect = QRectF(self.to_widget(0, 0), self.to_widget(self.image.width(), self.image.height()))
+        bx1, by1, bx2, by2 = self._bounds()
+        img_rect = QRectF(self.to_widget(bx1, by1), self.to_widget(bx2, by2))
         for k, a in ((10, 18), (5, 30), (2, 45)):
             p.setPen(Qt.PenStyle.NoPen)
             p.setBrush(QColor(0, 0, 0, a))
             p.drawRoundedRect(img_rect.adjusted(-k, -k + 4, k, k + 4), k, k)
         p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        if self.focus is not None:
+            p.setClipRect(img_rect)        # yakın bakış: resmin geri kalanı görünmez
         self._draw_image(p)
+        if self.focus is not None:
+            p.setClipRect(img_rect.adjusted(-3, -3, 3, 3))
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
 
         outline = QColor(18, 24, 38, 143)
@@ -623,6 +679,9 @@ class Canvas(QWidget):
         fm = p.fontMetrics()
         for prio, _i, rect, text, short, color in sorted(labels, key=lambda t: (t[0], t[1])):
             self._draw_label(p, rect, text, short, color, fm, strong=prio > 0)
+        p.setClipping(False)
+        if self.focus is not None:
+            self._draw_focus_chip(p)
 
         # çizim önizlemesi
         if self.first is not None and self.mouse is not None:

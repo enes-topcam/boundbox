@@ -256,6 +256,7 @@ ROLE_PHOTOS = Qt.ItemDataRole.UserRole + 15  # kaç farklı fotoğrafta geçtiğ
 ROLE_SHARE = Qt.ItemDataRole.UserRole + 16   # seçeneğin sınıf içindeki payı (0..1), dağılım çubuğu
 ROLE_EXPANDABLE = Qt.ItemDataRole.UserRole + 17  # açılabilir mi (fotoğraf listesi / sınıf kartı)
 ROLE_STATE = Qt.ItemDataRole.UserRole + 14   # "active" | "pending" | "zero" | "current" | "browse" | None
+ROLE_ZOOM = Qt.ItemDataRole.UserRole + 18    # yakın bakış kutucuğu: None (yok) | False | True (açılınca görünür)
 
 
 def theme_mono_width(text):
