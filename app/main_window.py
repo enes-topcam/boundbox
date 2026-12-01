@@ -11,10 +11,12 @@ from PySide6.QtWidgets import (
     QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
-from . import icons, panel, shortcuts, theme, voice
+from . import icons, panel, seg_import, shortcuts, theme, voice
+from . import segment as S
 from . import widgets as W
 from .canvas import Canvas
-from .dialogs import DuplicateDialog, ExportDialog, LabelDialog, SettingsDialog, SetupDialog, StatsDialog
+from .dialogs import (DuplicateDialog, ExportDialog, LabelDialog, SegImportDialog, SettingsDialog, SetupDialog,
+                      StatsDialog)
 from .exporters import Exporter
 from .image_list import ROLE_COUNT, ROLE_PATH, ImageList
 from .imageutil import box_label, load_image
@@ -22,7 +24,9 @@ from .importers import merge_labels, read_cvat
 from .project import IMAGE_EXTS, DuplicateFinder, Project
 from .selection import KeySelector
 
-FILTERS = ["Tüm fotoğraflar", "Etiketlenenler", "Etiket bekleyenler"]
+FILTERS = ["Tüm fotoğraflar", "Etiketlenenler", "Etiket bekleyenler", "Poligonu eksik olanlar"]
+# SAM3 çıktısı olan projelerde eklenir (index 4, 5, 6)
+SAM_FILTERS = ["SAM3: şüpheliler", "SAM3: kontrol bekleyenler", "SAM3: kontrol edilenler"]
 ROLE_KEY = Qt.ItemDataRole.UserRole + 1     # istatistik satırının altında fotoğraf listesi var: (sinif, attr, secenek)
 ROLE_PHOTO = Qt.ItemDataRole.UserRole + 2   # istatistikte fotoğraf satırı: resim adı
 UNSET = "(seçilmemiş)"
@@ -159,6 +163,11 @@ class MainWindow(QMainWindow):
         self.canvas.boxDrawn.connect(self.on_box_drawn)
         self.canvas.boxRightClicked.connect(self.on_box_menu)
         self.canvas.boxResized.connect(self.on_box_resized)
+        self.canvas.polygonDrawn.connect(self.on_polygon_drawn)
+        self.canvas.polygonChanged.connect(self.on_polygon_changed)
+        self.canvas.toolChanged.connect(self._on_tool_changed)
+        self.canvas.layerChanged.connect(self._on_layer_changed)
+        self.canvas.selectRequested.connect(lambda i: self.box_list.setCurrentRow(i))
         self.canvas.pressed.connect(lambda: setattr(self, "list_active", False))
         self.canvas.hint.connect(lambda t: self.hint_label.setText(t))
         self.canvas.emptyAction.connect(self.on_empty_list_click)
@@ -193,6 +202,11 @@ class MainWindow(QMainWindow):
         top.addWidget(self.btn_copy_name)
         top.addWidget(self.pos_label)
         top.addSpacing(6)
+        self.review_btn = W.tool_button("", icon="circle", slot=lambda: self.project and self.toggle_review())
+        self.review_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        self.review_btn.setIconSize(QSize(14, 14))
+        self.review_btn.hide()
+        top.addWidget(self.review_btn)
         top.addWidget(self.btn_browse)
         top.addStretch(1)
         top.addWidget(self.btn_fit)
@@ -203,12 +217,16 @@ class MainWindow(QMainWindow):
         dl = QHBoxLayout(draw)
         dl.setContentsMargins(10, 6, 10, 6)
         dl.setSpacing(8)
-        mode = W.tool_button("Kutu çiz", icon="square-dashed",
-                             tip="İki tıkla kutu çiz: önce sol üst, sonra sağ alt köşe")
+        mode = W.tool_button("Kutu çiz", icon="square-dashed", slot=lambda: self.canvas.cycle_tool())
         mode.setProperty("chip", "info")
         mode.setIconSize(QSize(15, 15))
-        mode.setCursor(Qt.CursorShape.ArrowCursor)
-        mode.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.tool_btn = mode
+        self._on_tool_changed("kutu")
+        self.layer_btn = W.tool_button("", icon="layers", slot=lambda: self.canvas.toggle_layer())
+        self.layer_btn.setProperty("chip", "info")
+        self.layer_btn.setIconSize(QSize(15, 15))
+        self.layer_btn.hide()
+        self.seg_project = False
         self.pill = QFrame()
         self.pill.setProperty("pill", "empty")
         pl = QHBoxLayout(self.pill)
@@ -225,6 +243,7 @@ class MainWindow(QMainWindow):
         self.options_label = W.label("", "small")
         self.hint_label = W.label("", "small")
         dl.addWidget(mode)
+        dl.addWidget(self.layer_btn)
         dl.addWidget(self.pill)
         dl.addWidget(self.btn_clear_sel)
         dl.addWidget(self.options_label)
@@ -471,8 +490,18 @@ class MainWindow(QMainWindow):
         W.set_icon(a, "folder-plus")
         self.btn_add.setMenu(am)
         self.btn_setup = W.tool_button("Sınıflar", icon="tags", tip="Sınıfları düzenle", slot=self.open_setup)
-        self.btn_import = W.tool_button("İçe aktar", icon="upload", tip="CVAT XML içe aktar",
+        self.btn_import = W.tool_button("İçe aktar", icon="upload", tip="İçe aktar",
                                         slot=lambda: self.import_cvat())
+        self.btn_import.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        im = QMenu(self.btn_import)
+        a = im.addAction("CVAT XML (kutular)…", lambda: self.import_cvat())
+        W.set_icon(a, "upload")
+        im.addSeparator()
+        a = im.addAction("Segmentasyon / SAM çıktısı · dosya…", lambda: self.import_segmentation(folder=False))
+        W.set_icon(a, "pentagon")
+        a = im.addAction("Segmentasyon / SAM çıktısı · klasör…", lambda: self.import_segmentation(folder=True))
+        W.set_icon(a, "folder-open")
+        self.btn_import.setMenu(im)
         for b in (self.btn_add, self.btn_setup, self.btn_import):
             tb.addWidget(b)
 
@@ -584,7 +613,10 @@ class MainWindow(QMainWindow):
             "onceki": lambda: self.step(-1), "sonraki": lambda: self.step(1),
             "sigdir": self.canvas.fit, "foto_sil": self.delete_images,
             "kutu_sil": self.delete_selected_box, "geri_al": self.undo,
-            "iptal": self.canvas.cancel, "sifirla": self.clear_selection,
+            "iptal": self.canvas.cancel, "sifirla": self.clear_selection, "arac": self.canvas.toggle_tool,
+            "firca": self.canvas.toggle_brush,
+            "katman": lambda: self.seg_project and self.canvas.toggle_layer(),
+            "kontrol": self.mark_reviewed,
             "disa_aktar": self.export, "istatistik": self.open_stats, "yenile": self.reload_project,
             "ara": self.focus_search, "ad_kopyala": self.copy_name,
             "ses_ac_kapat": self.toggle_voice,
@@ -602,7 +634,7 @@ class MainWindow(QMainWindow):
             for key in self.sel.all_keys() - used:
                 bind(key, lambda k=key: self.on_label_key(k))
 
-        tips = {"onceki": self.btn_prev, "sonraki": self.btn_next, "sigdir": self.btn_fit,
+        tips = {"arac": self.tool_btn, "katman": self.layer_btn, "kontrol": self.review_btn, "onceki": self.btn_prev, "sonraki": self.btn_next, "sigdir": self.btn_fit,
                 "foto_sil": self.btn_del_img, "sifirla": self.btn_clear_sel,
                 "disa_aktar": self.btn_export, "istatistik": self.btn_stats,
                 "ad_kopyala": self.btn_copy_name}
@@ -1065,6 +1097,7 @@ class MainWindow(QMainWindow):
         self.btn_browse.hide()
         self.sel = KeySelector(self.project)
         self._update_enabled()
+        self._update_seg_project()
         self.apply_shortcuts()
         self.refresh_image_list()
         self.refresh_stats()
@@ -1082,6 +1115,7 @@ class MainWindow(QMainWindow):
             self.current_image = None
             self.sel.p = self.project
             self.sel.validate()
+            self._update_seg_project()
             self.apply_shortcuts()
             self.refresh_image_list(select=cur)
             self._selection_changed()
@@ -1196,6 +1230,7 @@ class MainWindow(QMainWindow):
             QMessageBox.information(self, "Proje yok", "Önce bir proje klasörü açın.")
             return
         xmls = [p for p in paths if p.suffix.lower() == ".xml"]
+        jsons = [p for p in paths if p.suffix.lower() == ".json"]
         files = []
         for p in paths:
             if p.is_dir():
@@ -1205,6 +1240,8 @@ class MainWindow(QMainWindow):
         self._import_files(files)
         for x in xmls:
             self.import_cvat(str(x))
+        for j in jsons:
+            self.import_segmentation(str(j))
 
     # =================================================================
     #  Fotoğraf listesi / gezinme
@@ -1220,10 +1257,17 @@ class MainWindow(QMainWindow):
         self.image_list.clear()
         labeled = 0
         for name in self.images:
-            n = len(self.project.get_boxes(name))
+            boxes = self.project.get_boxes(name)
+            n = len(boxes)
             labeled += n > 0
             if (mode == 1 and not n) or (mode == 2 and n):
                 continue
+            if mode == 3 and not any(S.missing_poly(b) for b in boxes):
+                continue
+            if mode >= 4:
+                want = {4: ("supheli",), 5: ("supheli", "bekliyor"), 6: ("kontrol",)}.get(mode, ())
+                if S.review_state(boxes) not in want:
+                    continue
             if query and query not in name.lower():
                 continue
             it = QListWidgetItem(name)
@@ -1261,6 +1305,7 @@ class MainWindow(QMainWindow):
             self.btn_prev.setEnabled(False)
             self.btn_next.setEnabled(False)
             self.refresh_box_list()
+            self._update_review()
 
     def _update_progress(self, labeled=None):
         if labeled is None:
@@ -1299,6 +1344,7 @@ class MainWindow(QMainWindow):
         self.title_label.setText(fm.elidedText(name, Qt.TextElideMode.ElideMiddle, 320))
         self.title_label.setToolTip(name)
         self.btn_copy_name.setEnabled(True)
+        self._update_review()
         if self.browse:
             # etikete göre gezinme: sıra o etiketli fotoğraflar içinde
             names = [n for n, _ in self._photos_for(self.browse)]
@@ -1427,6 +1473,7 @@ class MainWindow(QMainWindow):
         self.refresh_box_list()
         self._refresh_current_list_item()
         self.refresh_stats()
+        self._update_review()
 
     def _push_box_undo(self):
         self.undo_stack.append({"tip": "kutu", "resim": self.current, "w": self.current_image.width(),
@@ -1447,10 +1494,14 @@ class MainWindow(QMainWindow):
             return
         self.project.set_boxes(u["resim"], u["w"], u["h"], u["kutular"])
         if u["resim"] == self.current:
+            row = self.box_list.currentRow()
             self.boxes = copy.deepcopy(u["kutular"])
             self.canvas.set_boxes(self.boxes)
             self.refresh_box_list()
+            if 0 <= row < len(self.boxes):
+                self.box_list.setCurrentRow(row)     # seçim (fırçanın hedefi) kaybolmasın
             self._refresh_current_list_item()
+            self._update_review()
         else:
             self.current_image = None
             self.refresh_image_list(select=u["resim"])
@@ -1509,6 +1560,157 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"Kutu kenarı güncellendi: {box_label(b)}"
                                      + (f"  ({key}: geri al)" if key else ""), 3000)
 
+    # ---------- poligon (segmentasyon) ----------
+    def _on_tool_changed(self, tool):
+        text, icon_name, tip = {
+            "kutu": ("Kutu çiz", "square-dashed", "İki tıkla kutu çiz: önce sol üst, sonra sağ alt köşe"),
+            "poligon": ("Poligon çiz", "pentagon", "Poligon: nesnenin çevresine tıkla, ilk noktaya tıklayınca biter"),
+            "firca": ("Fırça", "brush", "Fırça: sürükleyerek boya, düzenleme tuşu basılıyken sil. "
+                                         "Seçili etiketi boyar; [ ] ile boyut"),
+        }[tool]
+        self.tool_btn.setText(text)
+        W.set_icon(self.tool_btn, icon_name, "ink")
+        g = shortcuts.load_general(self.settings)
+        keys = " · ".join(f"{n}: {g[k]}" for k, n in (("arac", "kutu/poligon"), ("firca", "fırça")) if g.get(k))
+        self.tool_btn.setToolTip(tip + "\nTıkla: kutu → poligon → fırça" + (f"\n{keys}" if keys else ""))
+
+    def _on_layer_changed(self, layer):
+        self._show_layer(layer)
+        if self.project:
+            self.statusBar().showMessage(f"Düzenlenen katman: {S.LAYER_NAMES[layer]}", 2500)
+
+    def _show_layer(self, layer):
+        other = "tabak" if layer == "yemek" else "yemek"
+        self.layer_btn.setText(f"Katman: {S.LAYER_NAMES[layer]}")
+        key = shortcuts.load_general(self.settings).get("katman")
+        self.layer_btn.setToolTip(
+            f"SAM3 etiketlerinde düzenlenen poligon: {S.LAYER_NAMES[layer].lower()}. "
+            f"{S.LAYER_NAMES[other]} kesikli çizgiyle görünür.\nTıkla: {S.LAYER_NAMES[other].lower()} katmanına geç"
+            + (f"  ({key})" if key else ""))
+
+    def _update_seg_project(self):
+        """Projede SAM3 çıktısı (iki katmanlı segmentasyon) var mı: katman düğmesi ve SAM3 filtreleri."""
+        self.seg_project = any(S.seg_of(b) is not None
+                               for d in self.project.annotations.values() for b in d["kutular"])
+        self.layer_btn.setVisible(self.seg_project)
+        self._show_layer(self.canvas.layer)
+        mode = self.filter.currentIndex()
+        self.filter.blockSignals(True)
+        while self.filter.count() > len(FILTERS):
+            self.filter.removeItem(self.filter.count() - 1)
+        if self.seg_project:
+            self.filter.addItems(SAM_FILTERS)
+        self.filter.setCurrentIndex(mode if mode < self.filter.count() else 0)
+        self.filter.blockSignals(False)
+
+    def _update_review(self):
+        """Üstteki SAM3 kontrol durumu düğmesi (aktif fotoğraf)."""
+        st = S.review_state(self.boxes) if self.current else None
+        self.review_btn.setVisible(st is not None)
+        if st is None:
+            return
+        key = shortcuts.load_general(self.settings).get("kontrol")
+        if st == "kontrol":
+            text, icon_name, tip = "Kontrol edildi", "circle-check", "Tıkla: işareti kaldır"
+        else:
+            sus = sorted({r for b in self.boxes for r in S.suspects(b)})
+            text = "Şüpheli: " + ", ".join(sus) if st == "supheli" else "Kontrol bekliyor"
+            icon_name = "triangle-alert" if st == "supheli" else "circle"
+            tip = "Maskeler doğruysa (ya da düzelttiysen) tıkla: kontrol edildi, sonraki fotoğrafa geç"
+        fm = self.review_btn.fontMetrics()
+        self.review_btn.setText(fm.elidedText(text, Qt.TextElideMode.ElideRight, 320))
+        self.review_btn.setToolTip(f"SAM3 · {text}\n{tip}" + (f"  ({key})" if key else ""))
+        self.review_btn.setProperty("review", st)
+        W.set_icon(self.review_btn, icon_name, {"kontrol": "good", "supheli": "warn"}.get(st, "ink"))
+        theme.repolish(self.review_btn)
+
+    def toggle_review(self):
+        """Üstteki düğme: işaretliyse kaldırır, değilse işaretleyip sonrakine geçer."""
+        if S.review_state(self.boxes) == "kontrol":
+            self._set_reviewed(False)
+        else:
+            self.mark_reviewed()
+
+    def mark_reviewed(self):
+        """K: fotoğraftaki SAM3 etiketleri kontrol edildi, sonraki fotoğrafa geçilir."""
+        if self.current is None or self.current_image is None:
+            return
+        if S.review_state(self.boxes) is None:
+            self.statusBar().showMessage("Bu fotoğrafta SAM3 etiketi yok.", 3000)
+            return
+        if S.review_state(self.boxes) == "kontrol":
+            self.statusBar().showMessage("Zaten kontrol edildi (işareti kaldırmak için üstteki düğmeye tıkla).", 3000)
+            self.step(1)
+            return
+        visible = [self.image_list.item(k).data(Qt.ItemDataRole.UserRole) for k in range(self.image_list.count())]
+        row = visible.index(self.current) if self.current in visible else -1
+        nxt = visible[row + 1] if 0 <= row < len(visible) - 1 else None
+        self._set_reviewed(True)
+        if self.filter.currentIndex() in (4, 5):
+            # kontrol edilen fotoğraf bu filtreden çıkar: liste yenilenip sıradakine geçilir
+            self.current_image = None
+            self.refresh_image_list(select=nxt)
+        elif nxt or self.browse:
+            self.step(1)
+        if nxt is None and not self.browse:
+            self.statusBar().showMessage("Kontrol edildi · listedeki son fotoğraf.", 4000)
+
+    def _set_reviewed(self, value):
+        self._push_box_undo()
+        for b in self.boxes:
+            seg = S.seg_of(b)
+            if seg is not None:
+                seg["kontrol_edildi"] = value
+        self._save()
+        self.statusBar().showMessage("Kontrol edildi olarak işaretlendi." if value else "Kontrol işareti kaldırıldı.",
+                                     3000)
+
+    def on_polygon_drawn(self, rings):
+        """Poligon aracıyla yeni nesne çizildi: kutu gibi etiket sorulur."""
+        if self.current is None:
+            return
+        preview = S.apply_bbox({"sinif": "?", "attributeler": {}, "poligonlar": rings})
+        self.canvas.set_boxes(self.boxes + [preview])
+        res = self._ask_label()
+        if res is None:
+            self.canvas.set_boxes(self.boxes)
+            return
+        self._push_box_undo()
+        cls, attrs = res
+        box = S.apply_bbox({"sinif": cls, "x1": 0, "y1": 0, "x2": 0, "y2": 0,
+                            "attributeler": attrs, "poligonlar": rings})
+        if self.seg_project:
+            # SAM3 projesinde yeni nesne de aynı biçimde (tabak / yemek) tutulur
+            box.pop("poligonlar")
+            box[S.SEG] = S.new_seg(self.canvas.layer, rings)
+        self.boxes.append(box)
+        self._save()
+        if self.canvas.tool == "firca":
+            self.box_list.setCurrentRow(len(self.boxes) - 1)   # sonraki darbeler aynı etikete eklensin
+        self.statusBar().showMessage(f"Poligon eklendi: {box_label(self.boxes[-1])}", 3000)
+
+    def on_polygon_changed(self, i, rings):
+        """Poligon düzeltildi (nokta taşındı / eklendi / silindi, bölüm ya da baştan çizildi)."""
+        if self.current is None or not (0 <= i < len(self.boxes)):
+            return
+        self._push_box_undo()
+        b = self.boxes[i]
+        layer = self.canvas.layer
+        if self.seg_project and S.seg_of(b) is None and not b.get("poligonlar") and rings:
+            b[S.SEG] = S.new_seg(layer, [])          # SAM3 projesinde poligonsuz kutu da aynı biçime geçer
+        S.set_rings(b, rings, layer)
+        self._save()
+        self.box_list.setCurrentRow(i)
+        key = shortcuts.load_general(self.settings)["geri_al"]
+        what = f"{S.LAYER_NAMES[layer]} poligonu" if S.seg_of(b) is not None else "Poligon"
+        self.statusBar().showMessage(f"{what} güncellendi: {box_label(b)}"
+                                     + (f"  ({key}: geri al)" if key else ""), 3000)
+
+    def remove_polygon(self, i):
+        """Poligonu siler, etiket kutu olarak kalır."""
+        if 0 <= i < len(self.boxes) and S.rings_of(self.boxes[i], self.canvas.layer):
+            self.on_polygon_changed(i, [])
+
     def edit_box(self, i):
         if not (0 <= i < len(self.boxes)):
             return
@@ -1547,15 +1749,47 @@ class MainWindow(QMainWindow):
         a_edit = m.addAction("Etiketi düzenle")
         W.set_icon(a_edit, "pencil")
         mod = shortcuts.load_edit_modifier(self.settings)
-        a_resize = m.addAction(f"Kutuyu düzenle (kenar / köşe)\t{mod} + sürükle")
-        W.set_icon(a_resize, "square-dashed")
-        a_del = m.addAction("Kutuyu sil")
+        if not (0 <= i < len(self.boxes)):
+            return
+        layer = self.canvas.layer
+        sam = S.seg_of(self.boxes[i]) is not None
+        poly = bool(S.rings_of(self.boxes[i], layer))
+        name = f"{S.LAYER_NAMES[layer]} poligonu" if sam else "Poligon"      # SAM3: düzenlenen katman
+        acc = f"{S.LAYER_NAMES[layer]} poligonunu" if sam else "Poligonu"
+        acts = {}
+
+        def add(text, icon_name, fn):
+            a = m.addAction(text)
+            W.set_icon(a, icon_name)
+            acts[a] = fn
+
+        if poly:
+            add(f"{acc} düzenle (noktalar)\t{mod} + sürükle", "pentagon", lambda: self.canvas.arm_edit(i))
+            add("Bir kısmını yeniden çiz", "pencil", lambda: self.canvas.start_polygon(i, "bolum"))
+            add("Parça ekle", "plus", lambda: self.canvas.start_polygon(i, "parca"))
+            add(f"{acc} baştan çiz", "pentagon", lambda: self.canvas.start_polygon(i, "bastan"))
+            add(f"{acc} sil" if sam else "Poligonu kaldır (kutu kalsın)", "x", lambda: self.remove_polygon(i))
+        if not poly or sam:
+            add(f"Kutuyu düzenle (kenar / köşe)" + ("" if sam else f"\t{mod} + sürükle"), "square-dashed",
+                lambda: self.canvas.arm_edit(i, box=sam))
+        if not poly:
+            add(f"{name} çiz", "pentagon", lambda: self.canvas.start_polygon(i, "bastan"))
+        if sam:
+            other = "tabak" if layer == "yemek" else "yemek"
+            key = shortcuts.load_general(self.settings)["katman"]
+            add(f"{S.LAYER_NAMES[other]} katmanına geç" + (f"\t{key}" if key else ""), "layers",
+                lambda: self.canvas.set_layer(other))
+        a_brush = m.addAction("Fırçayla düzelt (boya / sil)")
+        W.set_icon(a_brush, "brush")
+        acts[a_brush] = lambda: (self.canvas.set_tool("firca"), self.box_list.setCurrentRow(i))
+        m.addSeparator()
+        a_del = m.addAction("Etiketi sil")
         W.set_icon(a_del, "trash-2")
         chosen = m.exec(pos)
         if chosen == a_edit:
             self.edit_box(i)
-        elif chosen == a_resize:
-            self.canvas.arm_edit(i)
+        elif chosen in acts:
+            acts[chosen]()
         elif chosen == a_del:
             self.delete_box(i)
 
@@ -1565,7 +1799,16 @@ class MainWindow(QMainWindow):
         for b in self.boxes if self.project else []:
             it = QListWidgetItem(box_label(b))
             it.setData(Qt.ItemDataRole.UserRole, b)
-            it.setToolTip(box_label(b) + "\nTıkla: seç · Çift tıkla: düzenle")
+            tip = box_label(b)
+            seg = S.seg_of(b)
+            if seg is not None:
+                sus = S.suspects(b)
+                tip += ("\nSAM3: kontrol edildi" if seg.get("kontrol_edildi")
+                        else "\nSAM3 şüpheli: " + ", ".join(sus) if sus else "\nSAM3: kontrol bekliyor")
+                empty = [S.LAYER_NAMES[k].lower() for k in S.LAYERS if not seg.get(k)]
+                if empty:
+                    tip += f"\nPoligonu yok: {', '.join(empty)}"
+            it.setToolTip(tip + "\nTıkla: seç · Çift tıkla: düzenle")
             self.box_list.addItem(it)
         self.box_list.blockSignals(False)
         self.canvas.set_selected(-1)
@@ -2024,6 +2267,58 @@ class MainWindow(QMainWindow):
         self.refresh_image_list(select=self.current)
         self.refresh_stats()
         QMessageBox.information(self, "Tamam", f"{n_boxes} kutu içe aktarıldı.")
+
+    def import_segmentation(self, path=None, folder=False):
+        """SAM vb. segmentasyon çıktısı: maskeler mevcut etiketlerle eşleştirilip poligon olarak eklenir."""
+        if not self.project:
+            return
+        if not path:
+            if folder:
+                path = QFileDialog.getExistingDirectory(self, "Segmentasyon çıktısı klasörü seç")
+            else:
+                path, _ = QFileDialog.getOpenFileName(
+                    self, "Segmentasyon çıktısı seç", "",
+                    "Segmentasyon (*.json *.xml *.txt *.png *.bmp *.tif *.tiff);;Tüm dosyalar (*)")
+        if not path:
+            return
+
+        def progress(text):
+            self.statusBar().showMessage(text)
+            QApplication.processEvents()
+
+        QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+        try:
+            src = seg_import.load(self.project, path, progress)
+        except Exception as e:  # noqa: BLE001
+            QApplication.restoreOverrideCursor()
+            QMessageBox.critical(self, "Hata", f"Okunamadı:\n{e}")
+            return
+        QApplication.restoreOverrideCursor()
+        self.statusBar().clearMessage()
+        if not src.count:
+            text = "Bu kaynakta projedeki fotoğraflara ait maske / poligon bulunamadı."
+            if src.orphans:
+                text += (f"\n\n{len(src.orphans)} fotoğraf adı projede yok "
+                         f"(ör. {', '.join(sorted(src.orphans)[:3])}).")
+            if src.warnings:
+                text += "\n\n" + "\n".join(src.warnings[:8])
+            QMessageBox.information(self, "Segmentasyon içe aktar", text)
+            return
+        dlg = SegImportDialog(self.project, src, self)
+        if dlg.exec() != SegImportDialog.DialogCode.Accepted:
+            return
+        result = dlg.result_plan()
+        n = seg_import.apply(self.project, src, result)
+        self.current_image = None
+        self.sel.validate()
+        self.apply_shortcuts()
+        self.refresh_image_list(select=self.current)
+        self.refresh_stats()
+        QMessageBox.information(
+            self, "Tamam",
+            f"{n} fotoğraf güncellendi: {result['eslesen']} etikete poligon eklendi, "
+            f"{result['yeni']} yeni etiket.\n\nYanlış olanları düzeltmek için soldaki filtreden "
+            "fotoğrafları gez; poligona sağ tıklayıp düzenleyebilirsin.")
 
     def open_stats(self):
         if self.project:

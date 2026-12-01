@@ -1,4 +1,8 @@
-"""Dışa aktarma: JSON, COCO, YOLO, Pascal VOC XML, CVAT XML, etiketli JPG, kesilmiş kutular (yeni proje)."""
+"""Dışa aktarma: JSON, COCO, YOLO, Pascal VOC XML, CVAT XML, etiketli JPG, kesilmiş kutular (yeni proje).
+
+Poligonu olan etiketler (segmentasyon) COCO segmentation, YOLO-seg ve CVAT polygon olarak yazılır.
+SAM3 kutularında (tabak / yemek) hangi maskenin yazılacağını `seg_layer` seçer; "ikisi"nde tabak
+maskeleri ayrı "tabak" sınıfı olur. JSON çıktısı her şeyi olduğu gibi yazar."""
 import itertools
 import copy
 import json
@@ -8,9 +12,10 @@ import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 from pathlib import Path
 
-from PySide6.QtCore import QRectF, Qt
-from PySide6.QtGui import QColor, QFont, QPainter, QPen, QImage
+from PySide6.QtCore import QPointF, QRectF, Qt
+from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPolygonF
 
+from . import segment as S
 from .imageutil import box_caption, image_size, load_image
 from .project import Project
 
@@ -31,11 +36,13 @@ def _sub(parent, tag, text=None, **attrs):
 class Exporter:
     def __init__(self, project, out_dir, only_labeled=True, copy_images=True,
                  yolo_mode="sinif", val_percent=0, crop_padding=6, crop_project=None, crop_filter=None, limit=0,
-                 progress=None):
+                 yolo_task="detect", seg_layer="yemek", progress=None):
         self.p = project
         self.out = Path(out_dir)
         self.copy_images = copy_images
         self.yolo_mode = yolo_mode          # "sinif" veya "sinif_attr"
+        self.yolo_task = yolo_task          # "detect" (kutu) veya "seg" (poligon)
+        self.seg_layer = seg_layer          # SAM3 kutuları: "yemek", "tabak" ya da "ikisi"
         self.val_percent = val_percent
         self.crop_padding = crop_padding    # kesilen kutunun her kenarına eklenen piksel
         self.crop_project = crop_project    # kesitlerden oluşturulacak yeni proje klasörü
@@ -60,6 +67,32 @@ class Exporter:
         if image not in self._sizes:
             self._sizes[image] = image_size(self.p.image_path(image))
         return self._sizes[image]
+
+    def has_sam(self):
+        return any(S.seg_of(b) is not None for i in self.images for b in self.p.get_boxes(i))
+
+    def boxes(self, image):
+        """Dışa aktarılacak kutular: SAM3 kutuları seçilen maskeyle sıradan poligonlu kutuya çevrilir."""
+        out = []
+        for b in self.p.get_boxes(image):
+            if S.seg_of(b) is None:
+                out.append(b)
+                continue
+            if self.seg_layer == "ikisi":
+                out.append(S.export_box(b, "yemek"))
+                t = S.export_box(b, "tabak")
+                t["sinif"], t["attributeler"] = S.TABAK_CLASS, {}
+                t["_tabak"] = True
+                out.append(t)
+            else:
+                out.append(S.export_box(b, self.seg_layer))
+        return out
+
+    def class_names(self):
+        names = self.p.class_names()
+        if self.seg_layer == "ikisi" and S.TABAK_CLASS not in names and self.has_sam():
+            names = names + [S.TABAK_CLASS]
+        return names
 
     def run(self, formats):
         if any(f != "kirp" for f in formats):
@@ -94,7 +127,7 @@ class Exporter:
     # ---------- COCO ----------
     def export_coco(self):
         self.progress("COCO JSON yazılıyor...")
-        cat_ids = {c["ad"]: i + 1 for i, c in enumerate(self.p.classes)}
+        cat_ids = {n: i + 1 for i, n in enumerate(self.class_names())}
         coco = {
             "info": {"description": self.p.name, "date_created": datetime.now().isoformat(timespec="seconds")},
             "licenses": [],
@@ -106,14 +139,16 @@ class Exporter:
         for img_id, img in enumerate(self.images, start=1):
             w, h = self.size(img)
             coco["images"].append({"id": img_id, "file_name": img, "width": w, "height": h})
-            for b in self.p.get_boxes(img):
+            for b in self.boxes(img):
                 if b["sinif"] not in cat_ids:
                     continue
                 bw, bh = b["x2"] - b["x1"], b["y2"] - b["y1"]
+                rings = S.rings_of(b)
+                seg = [[round(v, 2) for pt in r for v in pt] for r in rings]
                 coco["annotations"].append({
                     "id": ann_id, "image_id": img_id, "category_id": cat_ids[b["sinif"]],
                     "bbox": [round(b["x1"], 2), round(b["y1"], 2), round(bw, 2), round(bh, 2)],
-                    "area": round(bw * bh, 2), "iscrowd": 0, "segmentation": [],
+                    "area": round(S.area(rings) if rings else bw * bh, 2), "iscrowd": 0, "segmentation": seg,
                     "attributes": b.get("attributeler", {}),
                 })
                 ann_id += 1
@@ -128,7 +163,7 @@ class Exporter:
     def yolo_names(self):
         """YOLO sınıf listesi ve kutu -> sınıf id eşlemesi."""
         if self.yolo_mode == "sinif":
-            names = self.p.class_names()
+            names = self.class_names()
             return names, lambda b: names.index(b["sinif"]) if b["sinif"] in names else None
 
         names, key_to_id = [], {}
@@ -139,8 +174,14 @@ class Exporter:
                 key_to_id[key] = len(names)
                 names.append("_".join(key))
         attr_order = {c["ad"]: [a["ad"] for a in c["attributeler"] if a["secenekler"]] for c in self.p.classes}
+        tabak_id = None
+        if S.TABAK_CLASS in self.class_names() and S.TABAK_CLASS not in attr_order:
+            tabak_id = len(names)
+            names.append(S.TABAK_CLASS)
 
         def lookup(b):
+            if b.get("_tabak") and tabak_id is not None:
+                return tabak_id
             order = attr_order.get(b["sinif"])
             if order is None:
                 return None
@@ -162,16 +203,31 @@ class Exporter:
             splits = {"train": sorted(shuffled[n_val:]), "val": sorted(shuffled[:n_val])}
 
         skipped = 0
+        no_poly = 0
+        empty = 0
+        seg = self.yolo_task == "seg"
         for split, imgs in splits.items():
             lbl_dir = d / "labels" / split
             lbl_dir.mkdir(parents=True, exist_ok=True)
             for img in imgs:
                 w, h = self.size(img)
                 lines = []
-                for b in self.p.get_boxes(img):
+                for b in self.boxes(img):
                     cid = lookup(b)
                     if cid is None:
                         skipped += 1
+                        continue
+                    if seg and b.get("_maske_bos"):
+                        empty += 1               # SAM3 maskesi boş: kutu dikdörtgeni eğitimi bozar
+                        continue
+                    if seg:
+                        rings = S.rings_of(b)
+                        if not rings:
+                            no_poly += 1
+                        ring = S.merge_rings(rings) if rings else S.box_rect_ring(b)
+                        coords = " ".join(f"{min(max(x / w, 0), 1):.6f} {min(max(y / h, 0), 1):.6f}"
+                                          for x, y in ring)
+                        lines.append(f"{cid} {coords}")
                         continue
                     cx = (b["x1"] + b["x2"]) / 2 / w
                     cy = (b["y1"] + b["y2"]) / 2 / h
@@ -189,6 +245,12 @@ class Exporter:
         (d / "data.yaml").write_text("\n".join(yaml) + "\n", encoding="utf-8")
         if skipped:
             self.warnings.append(f"YOLO: {skipped} kutu atlandı (attribute'u seçilmemiş).")
+        if empty:
+            self.warnings.append(f"YOLO-seg: {empty} SAM3 etiketinin seçilen maskesi boş, yazılmadı "
+                                 "(soldaki 'Poligonu eksik olanlar' filtresiyle bulabilirsin).")
+        if no_poly:
+            self.warnings.append(f"YOLO-seg: {no_poly} etiketin poligonu yok, kutu dikdörtgeni poligon olarak "
+                                 "yazıldı (soldaki 'Poligonu eksik olanlar' filtresiyle bulabilirsin).")
 
     # ---------- Pascal VOC XML ----------
     def export_voc(self):
@@ -206,7 +268,7 @@ class Exporter:
             _sub(size, "height", h)
             _sub(size, "depth", 3)
             _sub(root, "segmented", 0)
-            for b in self.p.get_boxes(img):
+            for b in self.boxes(img):
                 obj = _sub(root, "object")
                 _sub(obj, "name", b["sinif"])
                 _sub(obj, "pose", "Unspecified")
@@ -229,7 +291,7 @@ class Exporter:
         main.mkdir(parents=True, exist_ok=True)
         (main / "default.txt").write_text("\n".join(Path(i).stem for i in self.images), encoding="utf-8")
         (d / "labelmap.txt").write_text(
-            "# label:color_rgb:parts:actions\n" + "\n".join(f"{n}:::" for n in self.p.class_names()),
+            "# label:color_rgb:parts:actions\n" + "\n".join(f"{n}:::" for n in self.class_names()),
             encoding="utf-8")
         if self.copy_images:
             self._copy_images(self.images, d / "JPEGImages")
@@ -255,7 +317,7 @@ class Exporter:
             lab = _sub(labels, "label")
             _sub(lab, "name", c["ad"])
             _sub(lab, "color", c["renk"])
-            _sub(lab, "type", "rectangle")
+            _sub(lab, "type", "any")
             attrs = _sub(lab, "attributes")
             for a in c["attributeler"]:
                 at = _sub(attrs, "attribute")
@@ -264,17 +326,30 @@ class Exporter:
                 _sub(at, "input_type", "select")
                 _sub(at, "default_value", a["secenekler"][0] if a["secenekler"] else "")
                 _sub(at, "values", " ".join(a["secenekler"]))
+        if S.TABAK_CLASS in self.class_names() and S.TABAK_CLASS not in self.p.class_names():
+            lab = _sub(labels, "label")
+            _sub(lab, "name", S.TABAK_CLASS)
+            _sub(lab, "color", "#a9a9a9")
+            _sub(lab, "type", "any")
+            _sub(lab, "attributes")
         _sub(meta, "dumped", now)
 
         for i, img in enumerate(self.images):
             w, h = self.size(img)
             im = _sub(root, "image", id=i, name=img, width=w, height=h)
-            for b in self.p.get_boxes(img):
-                bx = _sub(im, "box", label=b["sinif"], source="manual", occluded=0,
-                          xtl=f"{b['x1']:.2f}", ytl=f"{b['y1']:.2f}",
-                          xbr=f"{b['x2']:.2f}", ybr=f"{b['y2']:.2f}", z_order=0)
-                for k, v in b.get("attributeler", {}).items():
-                    _sub(bx, "attribute", v, name=k)
+            for b in self.boxes(img):
+                rings = S.rings_of(b)
+                if rings:            # CVAT'ta çok parçalı poligon yok: her parça ayrı polygon
+                    shapes = [_sub(im, "polygon", label=b["sinif"], source="manual", occluded=0,
+                                   points=";".join(f"{x:.2f},{y:.2f}" for x, y in r), z_order=0)
+                              for r in rings]
+                else:
+                    shapes = [_sub(im, "box", label=b["sinif"], source="manual", occluded=0,
+                                   xtl=f"{b['x1']:.2f}", ytl=f"{b['y1']:.2f}",
+                                   xbr=f"{b['x2']:.2f}", ybr=f"{b['y2']:.2f}", z_order=0)]
+                for el in shapes:
+                    for k, v in b.get("attributeler", {}).items():
+                        _sub(el, "attribute", v, name=k)
         _xml_write(root, self.out / "cvat" / "annotations.xml")
 
     # ---------- Etiketli JPG ----------
@@ -284,7 +359,7 @@ class Exporter:
         for n, img in enumerate(self.images, start=1):
             self.progress(f"Etiketli JPG çiziliyor... {n}/{len(self.images)}")
             image = load_image(self.p.image_path(img)).convertToFormat(QImage.Format.Format_RGB32)
-            draw_boxes(image, self.p.get_boxes(img), self.p.color)
+            draw_boxes(image, self.boxes(img), lambda c: "#a9a9a9" if c == S.TABAK_CLASS else self.p.color(c))
             image.save(str(d / (Path(img).stem + ".jpg")), "JPG", 92)
 
     # ---------- Kesilmiş kutular → yeni etiketli proje ----------
@@ -324,6 +399,16 @@ class Exporter:
                 nb = copy.deepcopy(b)
                 nb.update(x1=max(0.0, bx1 - x1), y1=max(0.0, by1 - y1),
                           x2=min(float(cw), bx2 - x1), y2=min(float(ch), by2 - y1))
+                seg = S.seg_of(nb)
+                if seg is not None:
+                    for layer in S.LAYERS:
+                        seg[layer] = S.offset_rings(seg.get(layer) or [], -x1, -y1, cw, ch)
+                elif S.rings_of(nb):
+                    nb["poligonlar"] = S.offset_rings(nb["poligonlar"], -x1, -y1, cw, ch)
+                    if nb["poligonlar"]:
+                        S.apply_bbox(nb)
+                    else:
+                        nb.pop("poligonlar")
                 new.set_boxes(name, cw, ch, [nb])
                 count += 1
         self.crop_count = count
@@ -371,8 +456,21 @@ def draw_boxes(image: QImage, boxes, color_fn):
     for b in boxes:
         color = QColor(color_fn(b["sinif"]))
         rect = QRectF(b["x1"], b["y1"], b["x2"] - b["x1"], b["y2"] - b["y1"])
-        p.setPen(QPen(color, line))
-        p.drawRect(rect)
+        rings = S.rings_of(b)
+        if rings:
+            path = QPainterPath()
+            for r in rings:
+                path.addPolygon(QPolygonF([QPointF(x, y) for x, y in r]))
+                path.closeSubpath()
+            fill = QColor(color)
+            fill.setAlpha(70)
+            p.setPen(QPen(color, line))
+            p.setBrush(fill)
+            p.drawPath(path)
+            p.setBrush(Qt.BrushStyle.NoBrush)
+        else:
+            p.setPen(QPen(color, line))
+            p.drawRect(rect)
         text = box_caption(b)
         pad = line * 2
         tw, th = fm.horizontalAdvance(text) + pad * 2, fm.height() + pad

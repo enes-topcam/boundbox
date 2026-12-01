@@ -1,5 +1,7 @@
-"""CVAT for images 1.1 XML içe aktarma (sınıflar + kutular)."""
+"""CVAT for images 1.1 XML içe aktarma (sınıflar + kutular + poligonlar)."""
 import xml.etree.ElementTree as ET
+
+from . import segment as S
 
 
 def read_cvat(path):
@@ -30,6 +32,16 @@ def read_cvat(path):
                 "x2": round(float(bx.get("xbr")), 2), "y2": round(float(bx.get("ybr")), 2),
                 "attributeler": {a.get("name"): (a.text or "").strip() for a in bx.findall("attribute")},
             })
+        for pg in im.findall("polygon"):
+            pts = [[float(v) for v in xy.split(",")] for xy in (pg.get("points") or "").split(";") if "," in xy]
+            rings = S.clean_rings([pts])
+            if not rings:
+                continue
+            boxes.append(S.apply_bbox({
+                "sinif": pg.get("label"), "x1": 0, "y1": 0, "x2": 0, "y2": 0,
+                "attributeler": {a.get("name"): (a.text or "").strip() for a in pg.findall("attribute")},
+                "poligonlar": rings,
+            }))
         images[im.get("name")] = {
             "genislik": int(float(im.get("width", 0))),
             "yukseklik": int(float(im.get("height", 0))),

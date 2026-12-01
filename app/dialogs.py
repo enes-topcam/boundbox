@@ -478,6 +478,41 @@ class ExportDialog(QDialog):
         self.y_attr.setChecked(True)
         yl.addWidget(self.y_cls)
         yl.addWidget(self.y_attr)
+        mode_group = QButtonGroup(self)       # aynı kutudaki görev seçimiyle karışmasın
+        mode_group.addButton(self.y_cls)
+        mode_group.addButton(self.y_attr)
+        trow = QHBoxLayout()
+        trow.addWidget(W.label("Görev", "muted"))
+        self.y_det = QRadioButton("Kutu (detect)")
+        self.y_seg = QRadioButton("Segmentasyon (seg) · poligonlar")
+        task_group = QButtonGroup(self)
+        task_group.addButton(self.y_det)
+        task_group.addButton(self.y_seg)
+        from . import segment as S
+        has_sam = any(S.seg_of(b) is not None for d in project.annotations.values() for b in d["kutular"])
+        has_poly = has_sam or any(b.get("poligonlar") for d in project.annotations.values() for b in d["kutular"])
+        (self.y_seg if has_poly else self.y_det).setChecked(True)
+        trow.addWidget(self.y_det)
+        trow.addWidget(self.y_seg)
+        trow.addStretch()
+        yl.addLayout(trow)
+        # SAM3 çıktısı: hangi maske yazılsın (YOLO, COCO, CVAT, VOC, JPG; JSON hepsini aynen yazar)
+        self.seg_layer = None
+        if has_sam:
+            srow = QHBoxLayout()
+            srow.addWidget(W.label("SAM3 maskesi", "muted"))
+            self.seg_layer = QComboBox()
+            for text, key in (("Yemek", "yemek"), ("Tabak", "tabak"),
+                              ("İkisi · tabak ayrı \"tabak\" sınıfı", "ikisi")):
+                self.seg_layer.addItem(text, key)
+            self.seg_layer.setToolTip("SAM3 etiketlerinde her kutunun tabak ve yemek poligonu var.\n"
+                                      "Yemek: model yemeğin sınırını öğrenir (corba_mercimek ...).\n"
+                                      "Tabak: tabağın / kasenin sınırını öğrenir, sınıf yine yemeğe göre.\n"
+                                      "İkisi: yemek maskeleri yemek sınıflarıyla, tabaklar ayrıca 'tabak' sınıfıyla.\n"
+                                      "Seçilen maskesi boş olan etiket YOLO-seg'e yazılmaz.")
+            srow.addWidget(self.seg_layer)
+            srow.addStretch()
+            yl.addLayout(srow)
         vrow = QHBoxLayout()
         self.val_check = QCheckBox("Train / Val olarak ayır")
         self.val_check.setChecked(True)
@@ -735,7 +770,198 @@ class ExportDialog(QDialog):
             "crop_project": self.crop_edit.text().strip(),
             "crop_filter": self.crop_filter(),
             "limit": self.limit_spin.value() if self.limit_check.isChecked() else 0,
+            "yolo_task": "seg" if self.y_seg.isChecked() else "detect",
+            "seg_layer": self.seg_layer.currentData() if self.seg_layer is not None else "yemek",
         }
+
+
+# =====================================================================
+#  Segmentasyon (SAM) içe aktarma
+# =====================================================================
+class SegImportDialog(QDialog):
+    """Okunan maskelerin özeti, etiket eşleme tablosu, güven eşiği ve eşleştirme seçenekleri.
+    Sonuç her değişiklikte yeniden hesaplanır."""
+
+    def __init__(self, project, src, parent=None):
+        from . import seg_import
+        super().__init__(parent)
+        self.p = project
+        self.src = src
+        self._plan = seg_import.plan
+        self._tvals = [None]                  # combo verisi -> hedef (0: atla)
+        self._targets = seg_import.targets(project)
+        self.setWindowTitle("Segmentasyon içe aktar")
+        self.setMinimumWidth(640)
+        lay, foot = _dialog_layout(self, "Segmentasyon içe aktar")
+
+        lines = [f"Biçim: {', '.join(src.formats) or '-'}",
+                 f"{len(src.shapes)} fotoğrafta {src.count} maske / poligon bulundu."]
+        if src.orphans:
+            ex = ", ".join(sorted(src.orphans)[:3])
+            lines.append(f"{len(src.orphans)} fotoğraf projede yok, atlanacak (ör. {ex}).")
+        if src.skipped_boxes:
+            lines.append(f"{src.skipped_boxes} şeklin poligonu yok (sadece kutu), atlanacak.")
+        lines += src.warnings[:5]
+        lay.addWidget(W.label("\n".join(lines), "muted", wrap=True))
+
+        # ---------- etiket eşleme ----------
+        self.map_combos = {}
+        defaults = seg_import.default_map(project, src)
+        counts = src.label_counts()
+        unlabeled = sum(1 for v in src.shapes.values() for s in v if s["etiket"] is None)
+        if src.labels or unlabeled:
+            mbox = QGroupBox("Etiket eşleme · dosyadaki ad → projedeki sınıf / seçenek")
+            ml = QVBoxLayout(mbox)
+            ml.setSpacing(6)
+            grid = QGridLayout()
+            grid.setHorizontalSpacing(12)
+            grid.setVerticalSpacing(4)
+            grid.setColumnStretch(2, 1)
+            row = 0
+            for label in src.labels:
+                combo = self._target_combo(new_name=label)
+                self._select(combo, defaults.get(label))
+                self.map_combos[label] = combo
+                grid.addWidget(W.label(label, "strong"), row, 0)
+                grid.addWidget(W.label(f"{counts.get(label, 0)} maske", "small"), row, 1)
+                grid.addWidget(combo, row, 2)
+                row += 1
+            self.unlabeled_combo = None
+            if unlabeled:
+                self.unlabeled_combo = self._target_combo()
+                grid.addWidget(W.label("(adı olmayan)", "strong"), row, 0)
+                grid.addWidget(W.label(f"{unlabeled} maske", "small"), row, 1)
+                grid.addWidget(self.unlabeled_combo, row, 2)
+                row += 1
+            holder = QWidget()
+            holder.setLayout(grid)
+            if row > 8:
+                from PySide6.QtWidgets import QScrollArea
+                area = QScrollArea()
+                area.setWidgetResizable(True)
+                area.setFrameShape(QFrame.Shape.NoFrame)
+                area.setWidget(holder)
+                area.setFixedHeight(260)
+                ml.addWidget(area)
+            else:
+                ml.addWidget(holder)
+            ml.addWidget(W.label("Tanınan adlar (corba, corba_mercimek, mercimek) kendiliğinden seçilir. "
+                                 "SAM3'e verdiğin metinleri (ör. \"lentil soup\") buradan sınıf ve seçeneğe bağla; "
+                                 "\"(atla)\" olanlar içe aktarılmaz.", "small", wrap=True))
+            lay.addWidget(mbox)
+        else:
+            self.unlabeled_combo = None
+
+        # ---------- güven skoru ----------
+        self.score_spin = None
+        if src.has_scores:
+            from PySide6.QtWidgets import QDoubleSpinBox
+            srow = QHBoxLayout()
+            srow.addWidget(W.label("En düşük güven skoru (altındakiler atlanır)", "muted"))
+            srow.addStretch()
+            self.score_spin = QDoubleSpinBox()
+            self.score_spin.setRange(0.0, 1.0)
+            self.score_spin.setSingleStep(0.05)
+            self.score_spin.setDecimals(2)
+            self.score_spin.setValue(0.5)
+            self.score_spin.setFixedWidth(84)
+            srow.addWidget(_stepper(self.score_spin))
+            lay.addLayout(srow)
+
+        # ---------- mevcut etiketler ----------
+        ebox = QGroupBox("Mevcut etiketler")
+        el = QVBoxLayout(ebox)
+        el.setSpacing(4)
+        self.match = QCheckBox("Kutuyla örtüşen maske o etiketin poligonu olsun (sınıf ve seçenekler korunur)")
+        self.match.setChecked(True)
+        self.overwrite = QCheckBox("Zaten poligonu olan etiketlerin poligonunu da değiştir")
+        self.overwrite.setToolTip("Kapalıyken elle düzelttiğin poligonlara dokunulmaz.")
+        self.split = QCheckBox("Maskenin ayrık parçalarını ayrı nesne say")
+        self.add_unmatched = QCheckBox("Hiçbir etiketle örtüşmeyen maskeleri yeni etiket olarak ekle")
+        for w in (self.match, self.overwrite, self.split, self.add_unmatched):
+            el.addWidget(w)
+        lay.addWidget(ebox)
+
+        self.result_label = W.label("", "strong", wrap=True)
+        lay.addWidget(self.result_label)
+
+        cancel = W.push_button("İptal", slot=self.reject)
+        cancel.setAutoDefault(False)
+        self.ok = W.push_button("İçe aktar", "upload", slot=self.accept, primary=True)
+        self.ok.setDefault(True)
+        foot.addStretch()
+        foot.addWidget(cancel)
+        foot.addWidget(self.ok)
+
+        # sınıflı çıktı (SAM3 metin istemi, COCO, YOLO...) ya da hiç eşleşme yoksa örtüşmeyenler de eklensin;
+        # sınıfsız SAM otomatik maskeleri ve mevcut kutular varsa sadece kutulara bağlansın (çöp maske eklenmesin)
+        first = self.result_plan()
+        self.add_unmatched.setChecked(bool(src.labels) or (first["eslesen"] == 0 and first["poligonlu"] == 0))
+        for w in (self.match, self.overwrite, self.split, self.add_unmatched):
+            w.toggled.connect(self._update)
+        for combo in list(self.map_combos.values()) + [self.unlabeled_combo]:
+            if combo is not None:
+                combo.currentIndexChanged.connect(self._update)
+        if self.score_spin is not None:
+            self.score_spin.valueChanged.connect(self._update)
+        self._update()
+
+    def _target_combo(self, new_name=None):
+        from .project import clean_name
+        combo = QComboBox()
+        combo.addItem("(atla)", 0)
+        if new_name and clean_name(new_name):
+            self._tvals.append(("+", new_name))
+            combo.addItem(f"+ Yeni sınıf: {clean_name(new_name)}", len(self._tvals) - 1)
+        for text, t in self._targets:
+            self._tvals.append(t)
+            combo.addItem(color_icon(self.p.color(t[0])), text, len(self._tvals) - 1)
+        combo.setMaxVisibleItems(16)
+        return combo
+
+    def _select(self, combo, target):
+        if target is None:
+            return
+        for k in range(combo.count()):
+            if self._tvals[combo.itemData(k)] == target:
+                combo.setCurrentIndex(k)
+                return
+
+    def _value(self, combo):
+        return self._tvals[combo.currentData()] if combo is not None else None
+
+    def result_plan(self):
+        return self._plan(
+            self.p, self.src, match=self.match.isChecked(), overwrite=self.overwrite.isChecked(),
+            split=self.split.isChecked(), add_unmatched=self.add_unmatched.isChecked(),
+            label_map={label: self._value(c) for label, c in self.map_combos.items()},
+            default_target=self._value(self.unlabeled_combo),
+            min_score=self.score_spin.value() if self.score_spin is not None else None)
+
+    def _update(self):
+        self.overwrite.setEnabled(self.match.isChecked())
+        r = self.result_plan()
+        parts = []
+        if r["eslesen"]:
+            parts.append(f"{r['eslesen']} etikete poligon eklenecek")
+        if r["yeni"]:
+            parts.append(f"{r['yeni']} yeni etiket eklenecek")
+        if r["yeni_siniflar"]:
+            parts.append(f"{len(r['yeni_siniflar'])} yeni sınıf ({', '.join(sorted(r['yeni_siniflar']))})")
+        skipped = []
+        if r["poligonlu"]:
+            skipped.append(f"{r['poligonlu']} zaten poligonlu")
+        if r["eslesmeyen"]:
+            skipped.append(f"{r['eslesmeyen']} eşleşmeyen")
+        if r["sinifsiz"]:
+            skipped.append(f"{r['sinifsiz']} sınıfı seçilmemiş (atla)")
+        if r["dusuk_skor"]:
+            skipped.append(f"{r['dusuk_skor']} düşük skorlu")
+        text = "Sonuç: " + (", ".join(parts) if parts else "hiçbir şey değişmeyecek")
+        if skipped:
+            text += f"\nAtlanacak: {', '.join(skipped)}"
+        self.result_label.setText(text)
+        self.ok.setEnabled(bool(r["kutular"]))
 
 
 # =====================================================================

@@ -190,6 +190,12 @@ QToolButton[mic="ptt"] {{ border-color: {t['line']}; color: {t['ink']}; backgrou
 QToolButton[mic="on"] {{ border-color: {t['good_bg']}; color: {t['good']}; background: {t['good_bg']}; }}
 QToolButton[mic="live"] {{ border-color: {t['good']}; color: {t['good']}; background: {t['good_bg']}; }}
 QToolButton[mic="none"] {{ border-color: {t['line']}; color: {t['disabled']}; }}
+QToolButton[review="kontrol"] {{ border-color: {t['good_bg']}; color: {t['good']}; background: {t['good_bg']};
+    font-size: 12px; font-weight: 650; padding: 2px 8px; }}
+QToolButton[review="supheli"] {{ border-color: {t['warn_bg']}; color: {t['warn']}; background: {t['warn_bg']};
+    font-size: 12px; font-weight: 650; padding: 2px 8px; }}
+QToolButton[review="bekliyor"] {{ border-color: {t['line']}; color: {t['ink']}; background: {t['surface']};
+    font-size: 12px; padding: 2px 8px; }}
 QToolButton::menu-indicator {{ image: none; width: 0; }}
 QToolButton[split="true"] {{ padding-right: 24px; }}
 QToolButton::menu-button {{ border: 0; border-left: 1px solid {t['line']}; width: 18px;
