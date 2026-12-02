@@ -129,8 +129,10 @@ Bu klasörü (fotoğraflar `images/` içinde) **Proje aç** ile açman yeter; bi
   geçiş yapar. Seçili katman dolgulu, diğer katman kesikli çizgiyle görünür. Nokta, bölüm ve fırça düzenlemeleri
   seçili katmana uygulanır. **Kutular** düğmesi kayıtlı kutuları maskelerin üstünde referans olarak gösterir.
   Kutuyu sağ tık > **Kutuyu düzenle** ile ayrıca düzeltebilirsin.
-- **Tabak sırası**: fotoğrafta yalnızca seçili tabağın maskesi görünür. **K** tabağı onaylar ve bekleyen sonraki
-  etikete geçer. Maskesi eksikse **K** aynı kutuya poligon çizmeyi başlatır. **A / D** etiketler arasında gezinir.
+- **Tabak sırası**: fotoğrafta seçili tabağın maskesi ve maskesi eksik tabakların kesikli kutuları görünür.
+  Eksik kutuyu sağdaki listeden veya kutu aracıyla fotoğraftan seçebilirsin. **K** bu kutuya poligon çizmeyi
+  başlatır. Maskesi hazır olan tabakta **K** etiketi onaylar ve sıradaki bekleyen tabağa geçer.
+  **A / D** etiketler arasında gezinir.
   **Tabak yok** ambalaj gibi nesneleri tabak sırasından ve tabak dışa aktarımından çıkarır. Sağdaki listeden
   etiketi yeniden seçerek bu işareti kaldırabilirsin. **Ctrl+Z** son değişikliği geri alır.
 - **Kontrol**: üstteki durum düğmesi maskesi eksik etiket sayısını, şüphe nedenini veya kontrol durumunu gösterir.

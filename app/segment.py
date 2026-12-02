@@ -64,6 +64,10 @@ def rings_of(box, layer=None):
     return [] if layer == "tabak" else box.get("poligonlar") or []
 
 
+def plate_mask_missing(box):
+    return not rings_of(box, "tabak") and plate_status(box) != "yok"
+
+
 def set_rings(box, rings, layer=None):
     """Düzeltilen poligonu yazar. Sıradan kutuda x1..y2 poligona uyar; SAM3 kutusunda kutu yerinde kalır."""
     s = seg_of(box)
@@ -91,7 +95,7 @@ def new_seg(layer, rings, *, source="elle"):
 def missing_poly(box, *, two_layers=False):
     """Projenin istediği poligonlardan biri eksik mi?"""
     if two_layers or seg_of(box) is not None:
-        return not rings_of(box, "yemek") or (plate_status(box) != "yok" and not rings_of(box, "tabak"))
+        return not rings_of(box, "yemek") or plate_mask_missing(box)
     return not rings_of(box)
 
 

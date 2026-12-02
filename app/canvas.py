@@ -229,7 +229,7 @@ class Canvas(QWidget):
     polygonChanged = Signal(int, object)              # kutu index, yeni poligon halkaları
     toolChanged = Signal(str)                         # "kutu" / "poligon" / "firca"
     layerChanged = Signal(str)                        # SAM3 katmanı: "yemek" / "tabak"
-    selectRequested = Signal(int)                     # fırçada Esc: hedef etiketi bırak (-1)
+    selectRequested = Signal(int)                     # tabak kutusu seç veya fırça hedefini bırak (-1)
     boxRightClicked = Signal(int, object)             # kutu index, global pozisyon
     boxResized = Signal(int, float, float, float, float)  # kutu index, yeni x1, y1, x2, y2
     hint = Signal(str)
@@ -414,7 +414,10 @@ class Canvas(QWidget):
 
     def _visible_indices(self):
         if self.plate_review:
-            return (self.selected,) if 0 <= self.selected < len(self.boxes) else ()
+            visible = [i for i, box in enumerate(self.boxes) if i != self.selected and S.plate_mask_missing(box)]
+            if 0 <= self.selected < len(self.boxes):
+                visible.append(self.selected)
+            return visible
         return range(len(self.boxes))
 
     def set_layer(self, layer):
@@ -1225,6 +1228,10 @@ class Canvas(QWidget):
                 if self.tool == "poligon" and self.selected >= 0 and self._inside(p):
                     self.start_polygon(self.selected, "bastan")
                     self._draft_click(p)
+                elif self.tool == "kutu":
+                    i = self._box_at(p)
+                    if i >= 0 and i != self.selected:
+                        self.selectRequested.emit(i)
                 return
             if self.tool == "poligon" and self.first is None:
                 if self._inside(p):
@@ -1643,8 +1650,10 @@ class Canvas(QWidget):
         other_layer = "tabak" if self.layer == "yemek" else "yemek"
         for i in self._visible_indices():
             b = self.boxes[i]
+            missing_plate = self.plate_review and S.plate_mask_missing(b)
             if self.plate_review:
-                text = short = plate_label(i)
+                short = plate_label(i)
+                text = f"{short} · Maske eksik" if missing_plate else short
                 color = QColor(theme.SAM3_LAYER_COLORS["tabak"])
             else:
                 text = box_label(b)
@@ -1697,7 +1706,8 @@ class Canvas(QWidget):
             p.setBrush(Qt.BrushStyle.NoBrush)
             p.setPen(QPen(outline, 1))
             p.drawRect(rect.adjusted(-width / 2 - 0.5, -width / 2 - 0.5, width / 2 + 0.5, width / 2 + 0.5))
-            p.setPen(QPen(color, width))
+            style = Qt.PenStyle.DashLine if missing_plate else Qt.PenStyle.SolidLine
+            p.setPen(QPen(color, width, style))
             p.drawRect(rect)
             if armed:
                 # sağ tıkla düzenlemeye açıldı: bütün kenarlar kesikli
@@ -1711,7 +1721,7 @@ class Canvas(QWidget):
                          "t": (rect.topLeft(), rect.topRight()), "b": (rect.bottomLeft(), rect.bottomRight())}
                 for s in sides:
                     p.drawLine(*lines[s])
-            if selected:
+            if selected and not missing_plate:
                 for corner in (rect.topLeft(), rect.topRight(), rect.bottomLeft(), rect.bottomRight()):
                     self._handle(p, corner, 7)
                 if editing:

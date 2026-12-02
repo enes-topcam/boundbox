@@ -2139,9 +2139,11 @@ class MainWindow(QMainWindow):
         self.box_empty.setText(empty if self.current else "Açık fotoğraf yok.")
         if self.plate_mode:
             states = [S.plate_status(b) for b in boxes]
+            missing = sum(S.plate_mask_missing(b) for b in boxes)
+            missing_note = f" · {missing} maske eksik" if missing else ""
             self.plate_summary.setText(f"{states.count('kontrol')} onaylı · "
                                        f"{states.count('bekliyor')} bekliyor · "
-                                       f"{states.count('yok')} tabak yok" if states else "")
+                                       f"{states.count('yok')} tabak yok{missing_note}" if states else "")
         self._update_box_buttons()
 
     def _update_box_buttons(self):
