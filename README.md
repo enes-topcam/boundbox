@@ -133,6 +133,8 @@ Bu klasörü (fotoğraflar `images/` içinde) **Proje aç** ile açman yeter; bi
   Eksik kutuyu sağdaki listeden veya kutu aracıyla fotoğraftan seçebilirsin. **K** bu kutuya poligon çizmeyi
   başlatır. Maskesi hazır olan tabakta **K** etiketi onaylar ve sıradaki bekleyen tabağa geçer.
   **A / D** etiketler arasında gezinir.
+  **Buraya kadar onayla**, açık listedeki ilk fotoğraftan seçili etikete kadar tabak maskesi hazır olanları
+  topluca onaylar. Maskesi eksik olanlar bekler. **Ctrl+Z** toplu onayı tek seferde geri alır.
   **Tabak yok** ambalaj gibi nesneleri tabak sırasından ve tabak dışa aktarımından çıkarır. Sağdaki listeden
   etiketi yeniden seçerek bu işareti kaldırabilirsin. **Ctrl+Z** son değişikliği geri alır.
   Sol alttaki sayaç, proje genelinde kutusu olan fotoğrafların kaçının tamamlandığını ve kaçının kaldığını gösterir.

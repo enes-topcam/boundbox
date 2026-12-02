@@ -51,7 +51,7 @@ class MainWindow(QMainWindow):
         self.current = None          # aktif resim adı
         self.current_image = None    # QImage
         self.boxes = []              # aktif resmin kutuları
-        self.undo_stack = []         # [{"tip": "kutu"|"resim_sil", ...}]
+        self.undo_stack = []         # kutu değişikliği, fotoğraf silme veya toplu tabak onayı
         self.memory = {"attr": {}}   # menüde son seçilenler: {"sinif", "attr": {sinif: {attr: deger}}}
         self.sel = None              # tuşla seçim (KeySelector)
         self.key_objects = []        # oluşturulan QShortcut'lar
@@ -363,6 +363,11 @@ class MainWindow(QMainWindow):
         plate_layout.setContentsMargins(12, 10, 12, 0)
         self.plate_summary = W.label("", "small", wrap=True)
         plate_layout.addWidget(self.plate_summary)
+        self.approve_through_btn = W.tool_button(
+            "Buraya kadar onayla", icon="circle-check", outline=True, slot=self._approve_plates_through,
+            tip="Açık listedeki ilk fotoğraftan seçili etikete kadar hazır tabak maskelerini onayla. "
+                "Maskesi eksik olanlar bekler.")
+        plate_layout.addWidget(self.approve_through_btn, alignment=Qt.AlignmentFlag.AlignLeft)
         plate_layout.addStretch()
         rl.addWidget(self.plate_panel, 2)
         self.plate_panel.hide()
@@ -1584,6 +1589,9 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage("Geri alınacak bir şey yok.", 3000)
             return
         u = self.undo_stack.pop()
+        if u["tip"] == "tabak_toplu":
+            self._undo_plate_approvals(u)
+            return
         if u["tip"] == "resim_sil":
             restored = self.project.restore_images(u["tokens"])
             self.current_image = None
@@ -1796,6 +1804,7 @@ class MainWindow(QMainWindow):
         active = self.current is not None and 0 <= i < len(self.boxes)
         self.review_btn.setVisible(active)
         self.no_plate_btn.setVisible(active)
+        self.approve_through_btn.setEnabled(active)
         if not active:
             return
         b = self.boxes[i]
@@ -1810,6 +1819,98 @@ class MainWindow(QMainWindow):
         else:
             text, icon, tip = "Maskeyi çiz", "pentagon", "K: mevcut etikete tabak poligonu çiz"
         self._display_review(st, f"Tabak {i + 1}/{len(self.boxes)} · {text}", icon, tip)
+
+    def _approve_plates_through(self):
+        item = self.image_list.currentItem()
+        last_box = self.box_list.currentRow()
+        if (not self.plate_mode or item is None or self.current is None
+                or item.data(Qt.ItemDataRole.UserRole) != self.current or not 0 <= last_box < len(self.boxes)):
+            return
+        if self.canvas.draft is not None or self.canvas.vedit is not None or self.canvas.brush is not None:
+            self.statusBar().showMessage("Önce açık çizimi bitir veya Esc ile iptal et.", 3000)
+            return
+        if self.boxes != self.project.get_boxes(self.current):
+            self.statusBar().showMessage("Açık fotoğraftaki değişiklikler henüz diske kaydedilmedi.", 5000)
+            return
+
+        saved = []
+        approved = missing = 0
+        error = None
+        last_photo = self.image_list.currentRow()
+        for row in range(last_photo + 1):
+            name = self.image_list.item(row).data(Qt.ItemDataRole.UserRole)
+            previous = self.project.annotations.get(name)
+            if previous is None:
+                continue
+            boxes = previous["kutular"]
+            revised = list(boxes)
+            count = 0
+            limit = last_box + 1 if row == last_photo else len(boxes)
+            for i, box in enumerate(boxes[:limit]):
+                if S.plate_status(box) != "bekliyor":
+                    continue
+                if not S.rings_of(box, "tabak"):
+                    missing += 1
+                    continue
+                seg = dict(S.seg_of(box), tabak_durumu="kontrol")
+                revised[i] = {**box, S.SEG: seg}
+                count += 1
+            if not count:
+                continue
+            try:
+                self.project.set_boxes(name, previous["genislik"], previous["yukseklik"], revised)
+            except OSError as exc:
+                error = f"{name}: {exc}"
+                break
+            saved.append(previous)
+            approved += count
+
+        if saved:
+            self.undo_stack.append({"tip": "tabak_toplu", "kayitlar": saved})
+            del self.undo_stack[:-100]
+            self._refresh_plate_approvals({data["resim"] for data in saved})
+        if error:
+            self._set_save_state(False, error)
+            self.statusBar().showMessage(f"{approved} tabak onaylandı. Kayıt durdu: {error}", 8000)
+            return
+        if saved and not self.save_ok:
+            self._set_save_state(True)
+        message = f"{approved} tabak onaylandı." if approved else "Bu aralıkta onaylanacak hazır maske yok."
+        if missing:
+            message += f" {missing} etiketin maskesi hâlâ eksik."
+        key = shortcuts.load_general(self.settings)["geri_al"]
+        self.statusBar().showMessage(message + (f"  ({key}: geri al)" if approved and key else ""), 6000)
+
+    def _undo_plate_approvals(self, entry):
+        records = entry["kayitlar"]
+        restored = set()
+        while records:
+            data = records[-1]
+            name = data["resim"]
+            try:
+                self.project.set_boxes(name, data["genislik"], data["yukseklik"], data["kutular"])
+            except OSError as exc:
+                self.undo_stack.append(entry)
+                self._refresh_plate_approvals(restored)
+                self._set_save_state(False, f"{name}: {exc}")
+                self.statusBar().showMessage(f"Toplu onayın geri alınması durdu: {name}: {exc}", 8000)
+                return
+            records.pop()
+            restored.add(name)
+        self._refresh_plate_approvals(restored)
+        if not self.save_ok:
+            self._set_save_state(True)
+        self.statusBar().showMessage("Toplu tabak onayı geri alındı.", 4000)
+
+    def _refresh_plate_approvals(self, changed):
+        if self.current in changed:
+            row = self.box_list.currentRow()
+            self.boxes = copy.deepcopy(self.project.get_boxes(self.current))
+            self.canvas.set_boxes(self.boxes)
+            self.refresh_box_list()
+            self.box_list.setCurrentRow(row)
+            self._update_review()
+        self._update_progress()
 
     def _set_plate_status(self, state):
         i = self.box_list.currentRow()
