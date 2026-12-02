@@ -1,5 +1,7 @@
 from PySide6.QtGui import QImage, QImageReader, QImageIOHandler
 
+from . import segment as S
+
 
 def load_image(path) -> QImage:
     """Resmi telefon EXIF yönüne göre döndürülmüş olarak yükler."""
@@ -17,6 +19,19 @@ def image_size(path):
     if reader.transformation() & QImageIOHandler.Transformation.TransformationRotate90:
         w, h = h, w
     return w, h
+
+
+def plate_label(index):
+    return f"Tabak {index + 1}"
+
+
+def plate_note(box):
+    status = S.plate_status(box)
+    if status == "yok":
+        return "Tabak yok"
+    if status == "kontrol":
+        return "Onaylı"
+    return "Kontrol bekliyor" if S.rings_of(box, "tabak") else "Maske eksik"
 
 
 def box_label(box) -> str:

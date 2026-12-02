@@ -15,6 +15,8 @@ import shutil
 import time
 from pathlib import Path
 
+from . import segment as S
+
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".bmp", ".webp", ".tif", ".tiff"}
 PALETTE = [
     "#e6194b", "#3cb44b", "#4363d8", "#f58231", "#911eb4", "#42d4f4",
@@ -203,17 +205,20 @@ class Project:
     def get_boxes(self, image):
         return self.annotations.get(image, {}).get("kutular", [])
 
+    def has_sam3(self):
+        return any(S.seg_of(box) is not None
+                   for annotation in self.annotations.values() for box in annotation["kutular"])
+
     def set_boxes(self, image, width, height, boxes):
         """Resmin kutularını kaydeder (boşsa dosyayı siler)."""
         path = self._ann_path(image)
         if not boxes:
+            path.unlink(missing_ok=True)
             self.annotations.pop(image, None)
-            if path.exists():
-                path.unlink()
             return
         data = {"resim": image, "genislik": width, "yukseklik": height, "kutular": boxes}
-        self.annotations[image] = data
         write_json(path, data)
+        self.annotations[image] = data
 
     def _rewrite_boxes(self, fn) -> int:
         """Tüm kutulara fn(kutu) uygular; fn None dönerse kutu silinir. Değişen kutu sayısını döner."""

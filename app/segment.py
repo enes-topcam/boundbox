@@ -43,18 +43,35 @@ def seg_of(box):
     return s if isinstance(s, dict) else None
 
 
+def plate_status(box):
+    """Tabak incelemesi. Eski tam kontrollerde kayıtlı tabak da onaylıdır."""
+    seg = seg_of(box) or {}
+    state = seg.get("tabak_durumu")
+    if state == "yok":
+        return "yok"
+    if seg.get("tabak") and (state == "kontrol" or state is None and seg.get("kontrol_edildi")):
+        return "kontrol"
+    return "bekliyor"
+
+
 def rings_of(box, layer=None):
-    """Kutunun poligon halkaları (yoksa boş liste). SAM3 kutusunda `layer` katmanı (varsayılan yemek)."""
+    """Seçilen katmanın poligonları. Eski poligonlar yemek katmanına karşılık gelir."""
     s = seg_of(box)
     if s is not None:
+        if layer == "tabak" and s.get("tabak_durumu") == "yok":
+            return []
         return s.get(layer or "yemek") or []
-    return box.get("poligonlar") or []
+    return [] if layer == "tabak" else box.get("poligonlar") or []
 
 
 def set_rings(box, rings, layer=None):
     """Düzeltilen poligonu yazar. Sıradan kutuda x1..y2 poligona uyar; SAM3 kutusunda kutu yerinde kalır."""
     s = seg_of(box)
     if s is not None:
+        if layer == "tabak":
+            s["tabak_durumu"] = "bekliyor"
+        elif "tabak_durumu" not in s and plate_status(box) == "kontrol":
+            s["tabak_durumu"] = "kontrol"
         s[layer or "yemek"] = rings
     elif rings:
         box["poligonlar"] = rings
@@ -64,19 +81,18 @@ def set_rings(box, rings, layer=None):
     return box
 
 
-def new_seg(layer, rings):
-    """Elle eklenen nesne için SAM3 biçiminde segmentasyon."""
-    s = {"tabak": [], "yemek": [], "kaynak": "elle", "kontrol_edildi": False, "supheli": []}
+def new_seg(layer, rings, *, source="elle"):
+    """Yeni segmentasyon kaydı oluşturur."""
+    s = {"tabak": [], "yemek": [], "kaynak": source, "kontrol_edildi": False, "supheli": []}
     s[layer or "yemek"] = rings
     return s
 
 
-def missing_poly(box):
-    """Poligonu eksik mi (SAM3 kutusunda tabak ya da yemek boşsa)."""
-    s = seg_of(box)
-    if s is not None:
-        return not s.get("tabak") or not s.get("yemek")
-    return not box.get("poligonlar")
+def missing_poly(box, *, two_layers=False):
+    """Projenin istediği poligonlardan biri eksik mi?"""
+    if two_layers or seg_of(box) is not None:
+        return not rings_of(box, "yemek") or (plate_status(box) != "yok" and not rings_of(box, "tabak"))
+    return not rings_of(box)
 
 
 def suspects(box):
@@ -102,14 +118,12 @@ def review_state(boxes):
 
 def export_box(box, layer):
     """Dışa aktarma için SAM3 kutusunu sıradan poligonlu kutuya çevirir (kopya).
-    Maskesi boşsa poligonsuz kutu döner ve "_maske_bos" işaretlenir."""
-    nb = {k: v for k, v in box.items() if k != SEG}
-    rings = (seg_of(box) or {}).get(layer) or []
+    Seçilen katman boşsa kayıtlı kutuyu poligonsuz döndürür."""
+    nb = {k: v for k, v in box.items() if k not in (SEG, "poligonlar")}
+    rings = rings_of(box, layer)
     if rings:
         nb["poligonlar"] = rings
         apply_bbox(nb)
-    else:
-        nb["_maske_bos"] = True
     return nb
 
 
@@ -131,6 +145,38 @@ def bbox(rings):
     xs = [p[0] for r in rings for p in r]
     ys = [p[1] for r in rings for p in r]
     return min(xs), min(ys), max(xs), max(ys)
+
+
+def smooth_arc(points, radius, inside):
+    """Açık bir kenar parçasını, uçlarını ve fırça alanını koruyarak yumuşatır."""
+    distances = [0.0]
+    for a, b in zip(points, points[1:]):
+        distances.append(distances[-1] + math.dist(a, b))
+    length = distances[-1]
+    if length < 0.01:
+        return points
+    # Noktalar eşit aralıklı olunca piksel basamakları ve seyrek noktalar aynı şekilde işlenir.
+    steps = min(1024, max(2, math.ceil(length / max(0.6, radius / 5))))
+    samples = [points[0]]
+    edge = 1
+    for i in range(1, steps):
+        d = length * i / steps
+        while distances[edge] < d:
+            edge += 1
+        a, b = points[edge - 1], points[edge]
+        t = (d - distances[edge - 1]) / (distances[edge] - distances[edge - 1])
+        samples.append((a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])))
+    samples.append(points[-1])
+
+    editable = [inside(point) for point in samples[1:-1]]
+    for _ in range(5):
+        smooth = [samples[0]]
+        for a, b, c, selected in zip(samples, samples[1:], samples[2:], editable):
+            point = ((a[0] + 2 * b[0] + c[0]) / 4, (a[1] + 2 * b[1] + c[1]) / 4)
+            smooth.append(point if selected and inside(point) else b)
+        smooth.append(samples[-1])
+        samples = smooth
+    return samples
 
 
 def clean_rings(rings, w=None, h=None):

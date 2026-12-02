@@ -16,6 +16,7 @@ PRIMARY_HOVER = "#2448C4"
 LABEL_BG = "#142031"         # kutu başlığı zemini (iki temada aynı)
 DRAFT = "#FFDC76"            # çizilmekte olan kutu
 EDIT_EDGE = "#FFE08A"        # taşınan kenar
+SAM3_LAYER_COLORS = {"yemek": "#3B82F6", "tabak": "#F59E0B"}
 
 TOKENS = {
     "acik": {
@@ -182,6 +183,7 @@ QToolButton[primary="true"]:disabled {{ background: {t['line']}; border-color: {
 QToolButton[chip="filter"] {{ background: {t['accent_soft']}; border-color: {t['accent_line']};
     color: {t['accent_ink']}; padding: 2px 8px; }}
 QToolButton[chip="filter"]:hover {{ border-color: {t['accent']}; }}
+QToolButton[chip="info"]:checked {{ border-color: {t['accent_line']}; background: {t['accent_soft']}; }}
 QToolButton[chip="info"] {{ border-color: {t['line']}; background: {t['surface']}; font-size: 12px;
     padding: 2px 6px; }}
 QToolButton[mic="off"] {{ border-color: {t['line']}; color: {t['dim']}; background: {t['surface']}; }}

@@ -13,7 +13,7 @@ GENERAL = [
     ("arac", "Çizim aracı: kutu / poligon", "P"),
     ("firca", "Fırça: boya / sil (aç / kapat)", "B"),
     ("katman", "SAM3: düzenlenen katman yemek / tabak", "T"),
-    ("kontrol", "SAM3: fotoğraf kontrol edildi, sonrakine geç", "K"),
+    ("kontrol", "SAM3: eksik maskeyi çiz veya kontrolü tamamla", "K"),
     ("sifirla", "Seçimi sıfırla (hiçbir şey seçili olmasın)", "X"),
     ("disa_aktar", "Dışa aktar", "Ctrl+E"),
     ("istatistik", "İstatistik penceresi", "Ctrl+I"),

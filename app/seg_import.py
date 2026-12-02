@@ -531,6 +531,7 @@ def plan(project, src, match=True, overwrite=False, split=False, add_unmatched=T
     min_score: bu güvenin altındaki maskeler atlanır (skoru olmayanlar her zaman alınır)"""
     if label_map is None:
         label_map = default_map(project, src)
+    sam_project = project.has_sam3()
     res = {"kutular": {}, "eslesen": 0, "yeni": 0, "poligonlu": 0, "sinifsiz": 0, "eslesmeyen": 0,
            "dusuk_skor": 0, "yeni_siniflar": set()}
 
@@ -573,7 +574,13 @@ def plan(project, src, match=True, overwrite=False, split=False, add_unmatched=T
                 if S.rings_of(b) and not overwrite:
                     res["poligonlu"] += 1
                     continue
-                S.set_rings(b, copy.deepcopy(shapes[si]["poligonlar"]))   # SAM3 kutusunda yemek katmanı
+                if sam_project and S.seg_of(b) is None:
+                    b.pop("poligonlar", None)
+                    b[S.SEG] = S.new_seg("yemek", [], source="ice_aktarim")
+                S.set_rings(b, copy.deepcopy(shapes[si]["poligonlar"]))
+                seg = S.seg_of(b)
+                if seg is not None:
+                    seg["kontrol_edildi"] = False
                 t = target_of(shapes[si])
                 if t and t[0] == b["sinif"]:                # kutuda boş kalan seçenekleri doldur
                     attrs = b.setdefault("attributeler", {})
@@ -594,7 +601,10 @@ def plan(project, src, match=True, overwrite=False, split=False, add_unmatched=T
                 continue
             nb = {"sinif": lab[0], "x1": 0, "y1": 0, "x2": 0, "y2": 0, "attributeler": lab[1],
                   "poligonlar": copy.deepcopy(s["poligonlar"])}
-            boxes.append(S.apply_bbox(nb))
+            S.apply_bbox(nb)
+            if sam_project:
+                nb[S.SEG] = S.new_seg("yemek", nb.pop("poligonlar"), source="ice_aktarim")
+            boxes.append(nb)
             res["yeni"] += 1
             changed = True
         if changed:

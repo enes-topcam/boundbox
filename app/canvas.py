@@ -1,7 +1,7 @@
 """Resim gösterme, iki tıkla kutu çizme, zoom ve gezinme alanı.
 
 - Sol tık: 1. tık sol üst köşe, 2. tık sağ alt köşe
-- Tekerlek: mouse'un olduğu yere doğru zoom
+- Tekerlek: yakınlaştırırken imlecin gösterdiği noktayı yavaşça merkeze yaklaştırır
 - Sağ tık basılı tutup sürükle (veya orta tuş): fotoğrafta gezin
 - Sağ tık (sürüklemeden): çizimi iptal eder; çizim yokken kutunun üstünde menü açar
 - Kutu kenarını düzenleme sadece düzenleme tuşu (varsayılan Shift, ayarlardan değişir) basılıyken
@@ -28,17 +28,25 @@ SAM3 çıktısı (kutu["segmentasyon"], iki katman: tabak / yemek):
 """
 import copy
 import math
+from time import monotonic
 
-from PySide6.QtCore import QEvent, QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QBrush, QColor, QFont, QImage, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
+from PySide6.QtCore import QEasingCurve, QEvent, QPointF, QRectF, Qt, QVariantAnimation, Signal
+from PySide6.QtGui import (
+    QBrush, QColor, QFont, QImage, QPainter, QPainterPath, QPainterPathStroker, QPen, QPixmap, QPolygonF,
+)
 from PySide6.QtWidgets import QApplication, QPushButton, QWidget
 
 from . import segment as S
 from . import theme
-from .imageutil import box_label
+from .imageutil import box_label, plate_label
+from .point_mask import PointMaskJobs
 
 MAX_SCALE = 12.0     # en fazla 1 resim pikseli = 12 ekran pikseli
 ZOOM_STEP = 1.2
+ZOOM_DURATION = 145  # ms
+ZOOM_CENTER_PULL = 0.26
+ZOOM_GESTURE_PAUSE = 0.35
+ZOOM_POINTER_SLOP = 4
 DRAG_THRESHOLD = 4
 EDGE_PAD = 30        # resmin çevresinde bırakılan boşluk (ekran pikseli); kenara tıklamayı kolaylaştırır
 HANDLE_TOL = 6       # kutu kenarını yakalama mesafesi (ekran pikseli)
@@ -63,6 +71,89 @@ BRUSH_MIN, BRUSH_MAX = 2, 150     # fırça yarıçapı (ekran pikseli)
 _HALF = bytes(1 if v >= 128 else 0 for v in range(256))
 
 
+def _rings_path(rings):
+    path = QPainterPath()
+    path.setFillRule(Qt.FillRule.WindingFill)
+    for ring in rings:
+        path.addPolygon(QPolygonF([QPointF(x, y) for x, y in ring]))
+        path.closeSubpath()
+    return path
+
+
+def _stroke_path(points, radius):
+    path = QPainterPath()
+    if len(points) == 1:
+        path.addEllipse(QPointF(*points[0]), radius, radius)
+        return path
+    path.moveTo(*points[0])
+    for point in points[1:]:
+        path.lineTo(*point)
+    stroker = QPainterPathStroker()
+    stroker.setWidth(2 * radius)
+    stroker.setCapStyle(Qt.PenCapStyle.RoundCap)
+    stroker.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+    return stroker.createStroke(path)
+
+
+def _smooth_brushed_ring(ring, region, radius, width, height):
+    def inside(point):
+        x, y = point
+        return 0 < x < width and 0 < y < height and region.contains(QPointF(x, y))
+
+    def boundary(outside, inside_point):
+        for _ in range(14):
+            mid = ((outside[0] + inside_point[0]) / 2, (outside[1] + inside_point[1]) / 2)
+            if inside(mid):
+                inside_point = mid
+            else:
+                outside = mid
+        return inside_point
+
+    touched = [inside(point) for point in ring]
+    if not any(touched) or all(touched):
+        return ring
+    start = touched.index(False)
+    points = ring[start:] + ring[:start + 1]
+    selected = touched[start:] + touched[:start + 1]
+    result = [points[0]]
+    arc = []
+    for prev, point, was_inside, is_inside in zip(points, points[1:], selected, selected[1:]):
+        if is_inside:
+            if not was_inside:
+                arc = [boundary(prev, point)]
+            arc.append(point)
+        else:
+            if was_inside:
+                arc.append(boundary(point, prev))
+                result.extend(S.smooth_arc(arc, radius, inside))
+            result.append(point)
+    return result[:-1]
+
+
+def _round_brushed_edge(rings, brush, width, height):
+    """Fırça darbesini vektör olarak uygular ve yalnız temas ettiği kenarı yumuşatır."""
+    radius = brush["r"]
+    footprint = _stroke_path(brush["pts"], radius)
+    bounds = QRectF(0, 0, width, height)
+    if not bounds.contains(footprint.boundingRect()):
+        frame = QPainterPath()
+        frame.addRect(bounds)
+        footprint = footprint.intersected(frame)
+    original = _rings_path(rings)
+    if not original.contains(footprint) and (not brush["erase"] or original.intersects(footprint)):
+        path = original.subtracted(footprint) if brush["erase"] else original.united(footprint)
+        parts = [[[p.x(), p.y()] for p in polygon] for polygon in path.toSubpathPolygons()]
+        # Etiket biçimi yalnız dış sınırları saklar. İçte kalan delikleri atla.
+        rings = []
+        for ring in sorted(parts, key=lambda r: abs(S.ring_signed_area(r)), reverse=True):
+            if ring and not S.contains(rings, *ring[0]):
+                rings.append(ring)
+    region = _stroke_path(brush["pts"], radius + 0.15)  # fırça izinin tam sınırını da kapsa
+    outlines = S.clean_rings(rings, width, height)
+    rounded = [_smooth_brushed_ring(ring, region, radius, width, height) for ring in outlines]
+    return S.clean_rings(rounded, width, height)
+
+
 class _BrushMask:
     """Fırçayla boyanan etiketin maskesi (resmin sadece gereken bölgesi, gri tonlu QImage).
 
@@ -79,16 +170,11 @@ class _BrushMask:
         if rings:
             self._ensure(*S.bbox(rings))
             if self.img is not None:
-                path = QPainterPath()
-                path.setFillRule(Qt.FillRule.WindingFill)
-                for r in rings:
-                    path.addPolygon(QPolygonF([QPointF(x, y) for x, y in r]))
-                    path.closeSubpath()
                 p = QPainter(self.img)
                 p.translate(-self.x, -self.y)
                 p.setPen(Qt.PenStyle.NoPen)
                 p.setBrush(QColor(255, 255, 255))
-                p.drawPath(path)
+                p.drawPath(_rings_path(rings))
                 p.end()
 
     def _ensure(self, x1, y1, x2, y2):
@@ -173,6 +259,16 @@ class Canvas(QWidget):
         self.scale = 1.0
         self.ox = self.oy = 0.0
         self.fitted = True
+        self._centered_zoom = False
+        self._wheel_anchor = None
+        self._zoom_end = None
+        self._zoom_animation = QVariantAnimation(self)
+        self._zoom_animation.setStartValue(0.0)
+        self._zoom_animation.setEndValue(1.0)
+        self._zoom_animation.setDuration(ZOOM_DURATION)
+        self._zoom_animation.setEasingCurve(QEasingCurve.Type.OutQuad)
+        self._zoom_animation.valueChanged.connect(self._advance_zoom)
+        self._zoom_animation.finished.connect(self._finish_zoom)
         self.boxes = []
         self.first = None          # ilk tık (resim koordinatı)
         self.mouse = None          # mouse (widget koordinatı)
@@ -192,8 +288,13 @@ class Canvas(QWidget):
         self.hov = None            # farenin altındaki tutamak: ("nokta"|"kenar"|"cizgi", bilgi)
         self.brush = None          # süren fırça darbesi: {"i", "erase", "pts", "r"}
         self.brush_r = 14          # fırça yarıçapı (ekran pikseli)
+        self.elliptic_brush = False
         self._mask = None          # _BrushMask: son boyanan etiketin maskesi
         self.layer = "yemek"       # SAM3 kutularında düzenlenen katman: "yemek" / "tabak"
+        self.show_reference_boxes = False
+        self.plate_review = False
+        self._point_jobs = None
+        self._point_revision = 0
         self.armed_box = False     # armed kutu poligon değil dikdörtgen olarak düzenleniyor (SAM3 kutusu)
         # düzenleme tuşuna basınca / bırakınca imleç fare kımıldamadan da değişsin
         QApplication.instance().installEventFilter(self)
@@ -202,6 +303,8 @@ class Canvas(QWidget):
     #  Dışarıdan çağrılanlar
     # ================================================================
     def set_image(self, image, boxes):
+        if self._point_jobs is not None:
+            self._point_jobs.cancel_pending()
         self.image = image if image is not None and not image.isNull() else None
         self.pix = QPixmap.fromImage(self.image) if self.image is not None else None
         self.cache = None
@@ -276,6 +379,9 @@ class Canvas(QWidget):
         self.update()
 
     def set_selected(self, index):
+        point_prompt = self.draft is not None and self.draft["mode"] == "sam"
+        if index != self.selected and (self.plate_review or point_prompt):
+            self._cancel_active()
         self.selected = index
         if self.armed >= 0 and index != self.armed:
             self.armed = -1
@@ -293,6 +399,23 @@ class Canvas(QWidget):
     def _rings(self, b):
         """Kutunun düzenlenen poligonu (SAM3 kutusunda aktif katman)."""
         return S.rings_of(b, self.layer)
+
+    def set_reference_boxes_visible(self, visible):
+        self.show_reference_boxes = visible
+        self.update()
+
+    def set_plate_review(self, active):
+        self._cancel_active()
+        self.plate_review = active
+        if active:
+            self.set_layer("tabak")
+        self._update_cursor()
+        self.update()
+
+    def _visible_indices(self):
+        if self.plate_review:
+            return (self.selected,) if 0 <= self.selected < len(self.boxes) else ()
+        return range(len(self.boxes))
 
     def set_layer(self, layer):
         """SAM3 kutularında hangi katman düzenlensin: "yemek" / "tabak"."""
@@ -319,8 +442,8 @@ class Canvas(QWidget):
         self.tool = tool
         self.first = None
         self.brush = None
-        if self.draft is not None and self.draft["mode"] == "yeni":
-            self.draft = None
+        if self.draft is not None and self.draft["mode"] in ("yeni", "sam"):
+            self._cancel_active()
         self.toolChanged.emit(tool)
         self._update_cursor()
         self.update()
@@ -344,6 +467,16 @@ class Canvas(QWidget):
         self._emit_hint()
         self.update()
 
+    def set_elliptic_brush(self, active):
+        self.elliptic_brush = active
+
+    def start_point_mask(self, i):
+        if self.image is None or not 0 <= i < len(self.boxes):
+            return
+        if self.draft and self.draft["mode"] == "sam" and self.draft["i"] == i:
+            return
+        self.start_polygon(i, "sam")
+
     def start_polygon(self, i, mode):
         """Var olan etiket için poligon çizimi başlatır.
         mode: "bastan" (poligonu baştan çiz), "parca" (yeni parça ekle), "bolum" (bir kısmını yeniden çiz)."""
@@ -357,6 +490,8 @@ class Canvas(QWidget):
         self.armed = -1
         self.selected = i
         self.draft = {"mode": mode, "i": i, "pts": [], "start": None, "held": False}
+        if mode == "sam":
+            self.draft.update(labels=[], rings=[], waiting=False, error="", revision=None)
         self.setFocus()
         self._update_cursor()
         self.update()
@@ -386,7 +521,7 @@ class Canvas(QWidget):
         """Esc: süren işi iptal eder; fırçada bir şey yoksa hedef etiketi bırakır."""
         if self._cancel_active():
             return True
-        if self.tool == "firca" and self.selected >= 0:
+        if self.tool == "firca" and self.selected >= 0 and not self.plate_review:
             self.selectRequested.emit(-1)
             return True
         return False
@@ -402,6 +537,8 @@ class Canvas(QWidget):
             self.update()
             return True
         if self.draft is not None:
+            if self.draft["mode"] == "sam" and self._point_jobs is not None:
+                self._point_jobs.cancel_pending()
             self.draft = None
             self._update_cursor()
             self.update()
@@ -424,14 +561,38 @@ class Canvas(QWidget):
         return False
 
     def fit(self):
+        self._stop_zoom()
         self.fitted = True
+        self._centered_zoom = False
+        self._wheel_anchor = None
         if self.image is not None:
-            x1, y1, x2, y2 = self._bounds()
-            self.scale = self._fit_scale()
-            self.ox = (self.width() - (x2 - x1) * self.scale) / 2 - x1 * self.scale
-            self.oy = (self.height() - (y2 - y1) * self.scale) / 2 - y1 * self.scale
+            self.scale, self.ox, self.oy = self._fit_view()
         self.update()
         self.zoomChanged.emit(round(self.scale * 100) if self.image is not None else 0)
+
+    def _animate_zoom(self, view):
+        self._zoom_animation.stop()
+        self._zoom_start = (self.scale, self.ox, self.oy)
+        self._zoom_end = view
+        self.fitted = False
+        self._centered_zoom = True
+        self._zoom_animation.start()
+
+    def _advance_zoom(self, progress):
+        self.scale, self.ox, self.oy = (a + (b - a) * progress for a, b in zip(self._zoom_start, self._zoom_end))
+        self.update()
+        self.zoomChanged.emit(round(self.scale * 100))
+
+    def _finish_zoom(self):
+        if self._zoom_end[0] == self._fit_scale():
+            self.fitted = True
+            self._centered_zoom = False
+            self._wheel_anchor = None
+        self._zoom_end = None
+
+    def _stop_zoom(self):
+        self._zoom_animation.stop()
+        self._zoom_end = None
 
     # ================================================================
     #  Koordinatlar
@@ -447,6 +608,12 @@ class Canvas(QWidget):
         w = max(1, self.width() - 2 * EDGE_PAD)
         h = max(1, self.height() - 2 * EDGE_PAD)
         return min(w / (x2 - x1), h / (y2 - y1))
+
+    def _fit_view(self):
+        x1, y1, x2, y2 = self._bounds()
+        scale = self._fit_scale()
+        return (scale, (self.width() - (x1 + x2) * scale) / 2,
+                (self.height() - (y1 + y2) * scale) / 2)
 
     def to_widget(self, x, y):
         return QPointF(self.ox + x * self.scale, self.oy + y * self.scale)
@@ -470,32 +637,41 @@ class Canvas(QWidget):
         return (min(max(x, 0.0), float(self.image.width())),
                 min(max(y, 0.0), float(self.image.height())))
 
-    def _clamp_offset(self):
-        """Resmin ekrandan kaçmasını engeller (kenarlarda EDGE_PAD kadar boşluk kalabilir); küçükse ortalar."""
+    def _center_view_on(self, x, y):
+        self.ox = self.width() / 2 - x * self.scale
+        self.oy = self.height() / 2 - y * self.scale
+
+    def _bounded_offset(self, scale, ox, oy, *, centered):
+        """Yakınlaştırılan görünümde resmin her noktası ekranın ortasına getirilebilir."""
         bx1, by1, bx2, by2 = self._bounds()
-        for axis in ("x", "y"):
-            view = self.width() if axis == "x" else self.height()
-            start = bx1 if axis == "x" else by1
-            size = ((bx2 - bx1) if axis == "x" else (by2 - by1)) * self.scale
-            # gösterilen bölgenin sol / üst kenarının ekrandaki yeri
-            o = (self.ox if axis == "x" else self.oy) + start * self.scale
-            if size + 2 * EDGE_PAD <= view:
+
+        def bound(view, start, end, offset):
+            size = (end - start) * scale
+            o = offset + start * scale
+            if centered:
+                half = view / 2
+                o = min(half, max(half - size, o))
+            elif size + 2 * EDGE_PAD <= view:
                 o = (view - size) / 2
             else:
                 o = min(float(EDGE_PAD), max(view - size - EDGE_PAD, o))
-            if axis == "x":
-                self.ox = o - start * self.scale
-            else:
-                self.oy = o - start * self.scale
+            return o - start * scale
+
+        return bound(self.width(), bx1, bx2, ox), bound(self.height(), by1, by2, oy)
+
+    def _clamp_offset(self):
+        self.ox, self.oy = self._bounded_offset(self.scale, self.ox, self.oy, centered=self._centered_zoom)
 
     def _box_at(self, p):
         x, y = self.to_image(p)
-        hits = [
-            (abs((b["x2"] - b["x1"]) * (b["y2"] - b["y1"])), i)
-            for i, b in enumerate(self.boxes)
-            if b["x1"] <= x <= b["x2"] and b["y1"] <= y <= b["y2"]
-            and (not self._rings(b) or S.contains(self._rings(b), x, y))
-        ]
+        hits = []
+        for i in self._visible_indices():
+            b = self.boxes[i]
+            if not (b["x1"] <= x <= b["x2"] and b["y1"] <= y <= b["y2"]):
+                continue
+            rings = self._rings(b)
+            if self.plate_review or not rings or S.contains(rings, x, y):
+                hits.append((abs((b["x2"] - b["x1"]) * (b["y2"] - b["y1"])), i))
         return min(hits)[1] if hits else -1
 
     # ---------- poligon tutamakları ----------
@@ -503,7 +679,7 @@ class Canvas(QWidget):
         """Noktaları tutulabilecek poligonlar: düzenleme tuşu basılıysa hepsi, yoksa sadece
         sağ tıkla düzenlemeye açılan."""
         if self._mod_held(mods):
-            return [i for i, b in enumerate(self.boxes) if self._rings(b)]
+            return [i for i in self._visible_indices() if self._rings(self.boxes[i])]
         if 0 <= self.armed < len(self.boxes) and not self.armed_box and self._rings(self.boxes[self.armed]):
             return [self.armed]
         return []
@@ -555,6 +731,8 @@ class Canvas(QWidget):
     def _start_brush(self, p, mods):
         erase = self._mod_held(mods)
         i = self._brush_target()
+        if self.plate_review and i is None:
+            return
         if i is None:
             hit = self._box_at(p)
             i = hit if hit >= 0 else None
@@ -572,19 +750,24 @@ class Canvas(QWidget):
         b, self.brush = self.brush, None
         i = b["i"]
         rings = copy.deepcopy(self._rings(self.boxes[i])) if i is not None else []
-        m = self._mask
-        if m is None or m.i != i or m.rings != rings or (i is None and m.rings):
-            m = _BrushMask(i, rings, self.image.width(), self.image.height())
-        m.paint(b["pts"], b["r"], b["erase"])
-        new = m.to_rings()
-        self._mask = m
+        w, h = self.image.width(), self.image.height()
+        if rings and self.elliptic_brush and self.layer == "tabak":
+            new = _round_brushed_edge(rings, b, w, h)
+            self._mask = None
+        else:
+            mask = self._mask
+            if mask is None or mask.i != i or mask.rings != rings:
+                mask = _BrushMask(i, rings, w, h)
+            mask.paint(b["pts"], b["r"], b["erase"])
+            new = mask.to_rings()
+            mask.rings = new
+            self._mask = mask
         self.update()
         if new == rings:
             return
-        m.rings = new
         if i is None:
             if new:
-                m.i = len(self.boxes)        # etiket sorulup eklenince bu index'i alır
+                self._mask.i = len(self.boxes)  # etiket sorulup eklenince bu index'i alır
                 self.polygonDrawn.emit(new)
         else:
             self.polygonChanged.emit(i, new)
@@ -595,7 +778,7 @@ class Canvas(QWidget):
         v = self._vertex_at(p, mods)
         if v:
             return ("nokta", v)
-        h = self._handle_at(p, mods)
+        h = None if self.plate_review else self._handle_at(p, mods)
         if h:
             return ("kenar", h)
         e = self._edge_at(p, mods)
@@ -650,7 +833,7 @@ class Canvas(QWidget):
 
     def _near_first(self, p):
         pts = self.draft["pts"]
-        if len(pts) < 3 or self.draft["mode"] == "bolum":
+        if len(pts) < 3 or self.draft["mode"] in ("bolum", "sam"):
             return False
         q = self.to_widget(*pts[0])
         return math.hypot(q.x() - p.x(), q.y() - p.y()) <= VERTEX_TOL
@@ -664,8 +847,15 @@ class Canvas(QWidget):
                 return
         self.draft["pts"].append((x, y))
 
-    def _draft_click(self, p):
+    def _draft_click(self, p, mods=Qt.KeyboardModifier.NoModifier):
         d = self.draft
+        if d["mode"] == "sam":
+            positive = not bool(mods & Qt.KeyboardModifier.ShiftModifier)
+            if self._inside(p) and (positive or d["pts"]):
+                d["pts"].append(self._clamp(*self.to_image(p)))
+                d["labels"].append(int(positive))
+                self._request_point_mask()
+            return
         d["held"] = True
         if d["mode"] == "bolum":
             snap = self._nearest_on_rings(d["i"], p, VERTEX_TOL)
@@ -699,13 +889,42 @@ class Canvas(QWidget):
         if rings:
             self.polygonChanged.emit(i, rings)
 
+    def _request_point_mask(self):
+        d = self.draft
+        self._point_revision += 1
+        d.update(revision=self._point_revision, rings=[], error="", waiting=bool(d["pts"]))
+        if d["pts"]:
+            if self._point_jobs is None:
+                self._point_jobs = PointMaskJobs(self)
+                self._point_jobs.ready.connect(self._point_mask_ready)
+            b = self.boxes[d["i"]]
+            bounds = (b["x1"], b["y1"], b["x2"], b["y2"])
+            self._point_jobs.submit(d["revision"], self.image, bounds, d["pts"], d["labels"], self.layer)
+        elif self._point_jobs is not None:
+            self._point_jobs.cancel_pending()
+        self._emit_hint()
+        self.update()
+
+    def _point_mask_ready(self, revision, rings, error):
+        d = self.draft
+        if d is None or d["mode"] != "sam" or d["revision"] != revision:
+            return
+        d.update(rings=rings, error=error, waiting=False)
+        self._emit_hint()
+        self.update()
+
     def _close_draft(self):
         d = self.draft
-        rings = S.clean_rings([[list(q) for q in d["pts"]]])
-        if len(d["pts"]) < 3 or not rings:
-            self.hint.emit("Poligon için en az 3 nokta gerekli")
-            self._hint_text = None
-            return
+        if d["mode"] == "sam":
+            rings = d["rings"]
+            if not rings or d["waiting"]:
+                return
+        else:
+            rings = S.clean_rings([[list(q) for q in d["pts"]]])
+            if len(d["pts"]) < 3 or not rings:
+                self.hint.emit("Poligon için en az 3 nokta gerekli")
+                self._hint_text = None
+                return
         self.draft = None
         self._update_cursor()
         self.update()
@@ -721,6 +940,9 @@ class Canvas(QWidget):
         d = self.draft
         if d["pts"]:
             d["pts"].pop()
+            if d["mode"] == "sam":
+                d["labels"].pop()
+                self._request_point_mask()
         elif d["mode"] == "bolum" and d["start"] is not None:
             d["start"] = None
         else:
@@ -732,7 +954,7 @@ class Canvas(QWidget):
         """Farenin altındaki kutu kenarı / köşesi: (kutu index, {"l","r","t","b"} alt kümesi) ya da None.
         Düzenleme tuşu basılı değilse sadece sağ tıkla düzenlemeye açılan kutu yakalanır."""
         if self._mod_held(mods):
-            candidates = range(len(self.boxes))
+            candidates = self._visible_indices()
         elif 0 <= self.armed < len(self.boxes):
             candidates = (self.armed,)
         else:
@@ -840,7 +1062,18 @@ class Canvas(QWidget):
                     else "Kenarı yeni yerine götürüp tıkla · Esc iptal")
         elif self.draft is not None:
             d = self.draft
-            if d["mode"] == "bolum" and d["start"] is None:
+            if d["mode"] == "sam":
+                if d["waiting"]:
+                    text = "SAM 2.1 maskeyi hesaplıyor…"
+                elif d["error"]:
+                    text = "SAM 2.1: " + d["error"].splitlines()[0][:150]
+                elif d["rings"]:
+                    text = "Tıkla: ekle · Shift+tık: çıkar · Enter: kaydet · Esc: iptal"
+                elif d["pts"]:
+                    text = "Maske bulunamadı · Bir nokta daha ekle veya sağ tıkla son noktayı sil"
+                else:
+                    text = "Cismin içine tıkla · Shift+tık: dışarıda kalacak yeri işaretle"
+            elif d["mode"] == "bolum" and d["start"] is None:
                 text = "Düzelteceğin kısmın başında poligonun çizgisine tıkla · Esc iptal"
             elif d["mode"] == "bolum":
                 text = ("Doğru sınırı tıklayarak çiz, bitirmek için yine çizgiye tıkla · "
@@ -867,12 +1100,17 @@ class Canvas(QWidget):
             text = "Düzenlenecek kutunun kenarını / köşesini tut · Esc ya da boşa tık: bitir"
         elif self.tool == "firca":
             t = self._brush_target()
-            target = (f"Hedef: {box_label(self.boxes[t])} · Esc: hedefi bırak" if t is not None
-                      else "Boş yere boya: yeni etiket · etiketin üstünde başla: ona ekle")
+            if self.plate_review:
+                target = f"Hedef: {plate_label(t)}" if t is not None else "Sağdaki listeden tabağı seç"
+            else:
+                target = (f"Hedef: {box_label(self.boxes[t])} · Esc: hedefi bırak" if t is not None
+                          else "Boş yere boya: yeni etiket · etiketin üstünde başla: ona ekle")
             text = (f"Fırça ({round(self.brush_r)} px): sürükle boya · {self.edit_mod_name} basılı: sil · "
                     f"[ ] boyut · {target}")
         elif self.tool == "poligon":
             text = f"Poligon: nesnenin çevresine tıkla · {self.edit_mod_name} basılı: noktaları düzenle"
+        elif self.plate_review:
+            text = f"Sağ tık: tabak araçları · {self.edit_mod_name} basılı: noktaları düzenle"
         else:
             text = f"Sol üst köşeye tıkla · {self.edit_mod_name} basılı: kutu kenarını / poligonu düzenle"
         if text != self._hint_text:
@@ -884,38 +1122,62 @@ class Canvas(QWidget):
     # ================================================================
     def resizeEvent(self, e):
         self._place_empty_button()
+        self._stop_zoom()
+        self._wheel_anchor = None
         if self.image is not None:
-            if self.fitted:
+            if self.fitted or self.scale <= self._fit_scale():
                 self.fit()
             else:
+                old_size = e.oldSize()
+                if self._centered_zoom and old_size.isValid():
+                    old_center = QPointF(old_size.width() / 2, old_size.height() / 2)
+                    self._center_view_on(*self.to_image(old_center))
                 self._clamp_offset()
         super().resizeEvent(e)
 
     def wheelEvent(self, e):
         if self.image is None:
             return
+        if e.phase() in (Qt.ScrollPhase.ScrollBegin, Qt.ScrollPhase.ScrollEnd):
+            self._wheel_anchor = None
         steps = e.angleDelta().y() / 120
         if not steps:
             return
         if self.tool == "firca" and e.modifiers() & Qt.KeyboardModifier.ControlModifier:
+            self._wheel_anchor = None
             self.change_brush(steps)         # Ctrl + tekerlek: fırça boyutu
             return
+        if e.buttons() != Qt.MouseButton.NoButton:
+            return
         fit = self._fit_scale()
-        new = min(max(self.scale * (ZOOM_STEP ** steps), fit), max(MAX_SCALE, fit))
-        if new <= fit * 1.0001:
-            self.fit()
+        scale, ox, oy = self._zoom_end or (self.scale, self.ox, self.oy)
+        new = min(max(scale * (ZOOM_STEP ** steps), fit), max(MAX_SCALE, fit))
+        if new == scale:
+            return
+        if new == fit:
+            self._wheel_anchor = None
+            self._animate_zoom(self._fit_view())
             return
         p = e.position()
-        ix, iy = self.to_image(p)
-        self.scale = new
-        self.ox = p.x() - ix * new
-        self.oy = p.y() - iy * new
-        self.fitted = False
-        self._clamp_offset()
-        self.update()
-        self.zoomChanged.emit(round(self.scale * 100))
+        now = monotonic()
+        center = QPointF(self.width() / 2, self.height() / 2)
+        cursor, target, last = self._wheel_anchor or (p, None, now)
+        if target is None or now - last > ZOOM_GESTURE_PAUSE or (p - cursor).manhattanLength() > ZOOM_POINTER_SLOP:
+            cursor = p
+            aim = p if self._inside(p) else center
+            target = self._clamp(*self.to_image(aim))
+            point = self.to_widget(*target)
+        else:
+            point = QPointF(ox + target[0] * scale, oy + target[1] * scale)
+        self._wheel_anchor = (cursor, target, now)
+        pull = 1 - (1 - ZOOM_CENTER_PULL) ** abs(steps)
+        point += (center - point) * pull
+        offsets = self._bounded_offset(new, point.x() - target[0] * new, point.y() - target[1] * new, centered=True)
+        self._animate_zoom((new, *offsets))
 
     def mousePressEvent(self, e):
+        self._stop_zoom()
+        self._wheel_anchor = None
         self.pressed.emit()
         if self.image is None:
             return
@@ -930,7 +1192,7 @@ class Canvas(QWidget):
                 self._finish_edit()
                 return
             if self.draft is not None:
-                self._draft_click(p)
+                self._draft_click(p, e.modifiers())
                 self._update_cursor()
                 self.update()
                 return
@@ -958,6 +1220,11 @@ class Canvas(QWidget):
                 self._start_brush(p, e.modifiers())
                 self._update_cursor()
                 self.update()
+                return
+            if self.plate_review:
+                if self.tool == "poligon" and self.selected >= 0 and self._inside(p):
+                    self.start_polygon(self.selected, "bastan")
+                    self._draft_click(p)
                 return
             if self.tool == "poligon" and self.first is None:
                 if self._inside(p):
@@ -1075,7 +1342,7 @@ class Canvas(QWidget):
         # çift tık poligonu kapatır; diğer her durumda normal tık gibi davranır
         # (hızlı iki tıkla kutu çizerken ikinci köşe kaybolmasın)
         d = self.draft
-        if (e.button() == Qt.MouseButton.LeftButton and d is not None and d["mode"] != "bolum"
+        if (e.button() == Qt.MouseButton.LeftButton and d is not None and d["mode"] not in ("bolum", "sam")
                 and len(d["pts"]) >= 3):
             self._close_draft()
             return
@@ -1095,6 +1362,7 @@ class Canvas(QWidget):
         super().keyPressEvent(e)
 
     def leaveEvent(self, e):
+        self._wheel_anchor = None
         self.mouse = None
         self.hover = -1
         self._update_cursor()
@@ -1115,7 +1383,7 @@ class Canvas(QWidget):
     def _draw_image(self, p):
         s = self.scale
         iw, ih = self.image.width(), self.image.height()
-        if s < 1:
+        if s < 1 and self._zoom_end is None:
             # küçültülmüş hâli önbellekte tut, her harekette yeniden ölçekleme
             if self.cache is None or self.cache_scale != s:
                 self.cache = self.pix.scaled(max(1, round(iw * s)), max(1, round(ih * s)),
@@ -1124,14 +1392,17 @@ class Canvas(QWidget):
                 self.cache_scale = s
             p.drawPixmap(QPointF(self.ox, self.oy), self.cache)
         else:
-            # yakınlaştırınca sadece görünen kısmı çiz (pikseller net görünür)
+            # Geçiş boyunca önbelleği yeniden üretmeden görünen kısmı çiz.
             x0 = max(0, math.floor(-self.ox / s))
             y0 = max(0, math.floor(-self.oy / s))
             x1 = min(iw, math.ceil((self.width() - self.ox) / s))
             y1 = min(ih, math.ceil((self.height() - self.oy) / s))
             if x1 > x0 and y1 > y0:
                 target = QRectF(self.ox + x0 * s, self.oy + y0 * s, (x1 - x0) * s, (y1 - y0) * s)
+                p.save()
+                p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, s < 1)
                 p.drawPixmap(target, self.pix, QRectF(x0, y0, x1 - x0, y1 - y0))
+                p.restore()
 
     def _dot_brush(self):
         """Tuval zeminindeki silik nokta deseni (16 px aralıklı)."""
@@ -1213,7 +1484,7 @@ class Canvas(QWidget):
             path.closeSubpath()
         return path
 
-    def _draw_polygon(self, p, i, rings, color, outline):
+    def _draw_polygon(self, p, i, rings, color, outline, reference=None):
         """Poligonlu etiket: yarı saydam dolgu + çizgi; seçiliyse / düzenlenirken noktalar."""
         path = self._rings_path(rings)
         editing = self.vedit is not None and self.vedit["i"] == i
@@ -1229,6 +1500,8 @@ class Canvas(QWidget):
         p.setBrush(Qt.BrushStyle.NoBrush)
         p.setPen(QPen(color, width))
         p.drawPath(path)
+        if reference is not None:
+            self._draw_layer_outline(p, *reference, outline)
         target = self.draft is not None and self.draft["i"] == i and self.draft["mode"] == "bolum"
         if armed or target:
             p.setPen(QPen(QColor(theme.EDIT_EDGE), 2, Qt.PenStyle.DashLine))
@@ -1253,13 +1526,35 @@ class Canvas(QWidget):
             return
         path = self._rings_path(rings)
         p.setBrush(Qt.BrushStyle.NoBrush)
-        p.setPen(QPen(outline, 3))
-        p.drawPath(path)
-        p.setPen(QPen(color, 1.5, Qt.PenStyle.DashLine))
-        p.drawPath(path)
+        for stroke, width in ((outline, 4), (color, 2)):
+            pen = QPen(stroke, width)
+            pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+            pen.setDashPattern([8 / width, 5 / width])
+            p.setPen(pen)
+            p.drawPath(path)
+
+    def _draw_point_draft(self, painter, draft):
+        if draft["rings"]:
+            color = QColor(theme.SAM3_LAYER_COLORS[self.layer])
+            fill = QColor(color)
+            fill.setAlpha(82)
+            path = self._rings_path(draft["rings"])
+            painter.setPen(QPen(QColor(18, 24, 38, 168), 4))
+            painter.setBrush(fill)
+            painter.drawPath(path)
+            painter.setPen(QPen(color, 2))
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPath(path)
+        painter.setPen(QPen(QColor("#FFFFFF"), 1.6))
+        for xy, positive in zip(draft["pts"], draft["labels"]):
+            painter.setBrush(QColor("#16A34A" if positive else "#DC2626"))
+            painter.drawEllipse(self.to_widget(*xy), 5, 5)
 
     def _draw_draft(self, p):
         d = self.draft
+        if d["mode"] == "sam":
+            self._draw_point_draft(p, d)
+            return
         pts = [self.to_widget(*q) for q in d["pts"]]
         if d["mode"] == "bolum" and d["start"] is not None:
             pts.insert(0, self.to_widget(*d["start"][2]))
@@ -1297,7 +1592,12 @@ class Canvas(QWidget):
         if b["erase"]:
             color = QColor(15, 20, 30, 150)
         else:
-            color = QColor(self.color_fn(self.boxes[b["i"]]["sinif"]) if b["i"] is not None else theme.DRAFT)
+            if b["i"] is None:
+                color = QColor(theme.DRAFT)
+            else:
+                target = self.boxes[b["i"]]
+                color = QColor(theme.SAM3_LAYER_COLORS[self.layer] if self.plate_review or S.seg_of(target) is not None
+                               else self.color_fn(target["sinif"]))
             color.setAlpha(120)
         pen = QPen(color, 2 * b["r"] * self.scale)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
@@ -1340,22 +1640,46 @@ class Canvas(QWidget):
         outline = QColor(18, 24, 38, 143)
         labels = []                # (öncelik, rect, yazı, renk): kutulardan sonra, en üstte çizilir
 
-        for i, b in enumerate(self.boxes):
-            color = QColor(self.color_fn(b["sinif"]))
+        other_layer = "tabak" if self.layer == "yemek" else "yemek"
+        for i in self._visible_indices():
+            b = self.boxes[i]
+            if self.plate_review:
+                text = short = plate_label(i)
+                color = QColor(theme.SAM3_LAYER_COLORS["tabak"])
+            else:
+                text = box_label(b)
+                short = " › ".join(v for v in b.get("attributeler", {}).values() if v) or b["sinif"]
+                color = QColor(self.color_fn(b["sinif"]))
             rings = (self.vedit["rings"] if self.vedit is not None and self.vedit["i"] == i
                      else self._rings(b))
+            point_prompt = self.draft and self.draft["mode"] == "sam" and self.draft["i"] == i
+            if point_prompt:
+                rings = []
             box_mode = (self.edit is not None and self.edit["i"] == i) or (i == self.armed and self.armed_box)
             seg = S.seg_of(b)
-            if seg is not None:
-                for layer in S.LAYERS:
-                    if layer != self.layer or box_mode:
-                        self._draw_layer_outline(p, seg.get(layer) or [], color, outline)
             if rings and not box_mode:
-                rect = self._draw_polygon(p, i, rings, color, outline)
+                mask_color = color
+                reference = None
+                if seg is not None:
+                    mask_color = QColor(theme.SAM3_LAYER_COLORS[self.layer])
+                    if not self.plate_review:
+                        reference = (S.rings_of(b, other_layer), QColor(theme.SAM3_LAYER_COLORS[other_layer]))
+                rect = self._draw_polygon(p, i, rings, mask_color, outline, reference)
+                if self.show_reference_boxes:
+                    bounds = QRectF(self.to_widget(b["x1"], b["y1"]), self.to_widget(b["x2"], b["y2"])).normalized()
+                    p.setBrush(Qt.BrushStyle.NoBrush)
+                    p.setPen(QPen(outline, 3))
+                    p.drawRect(bounds)
+                    p.setPen(QPen(QColor("#E2E8F0"), 1, Qt.PenStyle.DotLine))
+                    p.drawRect(bounds)
                 selected = i == self.selected or i == self.armed or (self.vedit is not None and self.vedit["i"] == i)
-                short = " › ".join(v for v in b.get("attributeler", {}).values() if v) or b["sinif"]
-                labels.append((2 if selected else 1 if i == self.hover else 0, i, rect, box_label(b), short, color))
+                labels.append((2 if selected else 1 if i == self.hover else 0, i, rect, text, short, color))
                 continue
+            if not self.plate_review and (seg is not None or self.layer == "tabak"):
+                for layer in S.LAYERS:
+                    if not point_prompt or layer != self.layer:
+                        self._draw_layer_outline(p, S.rings_of(b, layer),
+                                                 QColor(theme.SAM3_LAYER_COLORS[layer]), outline)
             editing = self.edit is not None and self.edit["i"] == i
             if editing:
                 x1, y1, x2, y2 = self.edit["rect"]
@@ -1395,8 +1719,7 @@ class Canvas(QWidget):
                     cx = rect.left() if "l" in sides else rect.right() if "r" in sides else rect.center().x()
                     cy = rect.top() if "t" in sides else rect.bottom() if "b" in sides else rect.center().y()
                     self._handle(p, QPointF(cx, cy), 11)
-            short = " › ".join(v for v in b.get("attributeler", {}).values() if v) or b["sinif"]
-            labels.append((2 if selected else 1 if i == self.hover else 0, i, rect, box_label(b), short, color))
+            labels.append((2 if selected else 1 if i == self.hover else 0, i, rect, text, short, color))
 
         # etiketler: seçili / üstüne gelinen kutununki en üstte kalsın
         p.setFont(theme.ui_font(10, QFont.Weight.DemiBold))

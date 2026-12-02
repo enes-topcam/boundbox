@@ -1,11 +1,12 @@
 import copy
 import os
+from bisect import bisect_left, bisect_right
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QPoint, QSettings, QSize, Qt, QTimer
 from PySide6.QtGui import QActionGroup, QCursor, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
-    QAbstractItemView, QAbstractSpinBox, QApplication, QComboBox, QFileDialog, QFrame, QHBoxLayout,
+    QAbstractItemView, QAbstractSpinBox, QApplication, QButtonGroup, QComboBox, QFileDialog, QFrame, QHBoxLayout,
     QInputDialog, QKeySequenceEdit, QLabel, QLineEdit, QListWidget, QListWidgetItem, QMainWindow, QMenu, QMessageBox,
     QPlainTextEdit, QProgressBar, QProgressDialog, QSizePolicy, QSplitter, QTextEdit, QToolButton,
     QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
@@ -19,7 +20,7 @@ from .dialogs import (DuplicateDialog, ExportDialog, LabelDialog, SegImportDialo
                       StatsDialog)
 from .exporters import Exporter
 from .image_list import ROLE_COUNT, ROLE_PATH, ImageList
-from .imageutil import box_label, load_image
+from .imageutil import box_label, load_image, plate_label, plate_note
 from .importers import merge_labels, read_cvat
 from .project import IMAGE_EXTS, DuplicateFinder, Project
 from .selection import KeySelector
@@ -45,6 +46,7 @@ class MainWindow(QMainWindow):
         self.setAcceptDrops(True)
         self.settings = QSettings("etiketleme", "etiketleme")
         self.project = None
+        self.plate_mode = False
         self.images = []
         self.current = None          # aktif resim adı
         self.current_image = None    # QImage
@@ -207,6 +209,9 @@ class MainWindow(QMainWindow):
         self.review_btn.setIconSize(QSize(14, 14))
         self.review_btn.hide()
         top.addWidget(self.review_btn)
+        self.no_plate_btn = W.tool_button("Tabak yok", icon="x", slot=self._toggle_no_plate)
+        self.no_plate_btn.hide()
+        top.addWidget(self.no_plate_btn)
         top.addWidget(self.btn_browse)
         top.addStretch(1)
         top.addWidget(self.btn_fit)
@@ -221,12 +226,13 @@ class MainWindow(QMainWindow):
         mode.setProperty("chip", "info")
         mode.setIconSize(QSize(15, 15))
         self.tool_btn = mode
-        self._on_tool_changed("kutu")
-        self.layer_btn = W.tool_button("", icon="layers", slot=lambda: self.canvas.toggle_layer())
-        self.layer_btn.setProperty("chip", "info")
-        self.layer_btn.setIconSize(QSize(15, 15))
-        self.layer_btn.hide()
         self.seg_project = False
+        self.ellipse_brush_btn = W.tool_button("Eliptik düzeltme", icon="circle",
+                                             tip="Fırçanın geçtiği tabak kenarını yumuşak bir kavise dönüştürür.")
+        self.ellipse_brush_btn.setProperty("chip", "info")
+        self.ellipse_brush_btn.setCheckable(True)
+        self.ellipse_brush_btn.toggled.connect(self.canvas.set_elliptic_brush)
+        self._on_tool_changed("kutu")
         self.pill = QFrame()
         self.pill.setProperty("pill", "empty")
         pl = QHBoxLayout(self.pill)
@@ -243,7 +249,39 @@ class MainWindow(QMainWindow):
         self.options_label = W.label("", "small")
         self.hint_label = W.label("", "small")
         dl.addWidget(mode)
-        dl.addWidget(self.layer_btn)
+        dl.addWidget(self.ellipse_brush_btn)
+        self.point_mask_btn = W.tool_button("Noktayla maskele", icon="pentagon", slot=self._start_point_mask,
+                                            tip="Cismin içine tıkla. Shift+tık dışarıda kalacak yeri işaretler.")
+        self.point_mask_btn.setProperty("chip", "info")
+        self.point_mask_btn.setEnabled(False)
+        dl.addWidget(self.point_mask_btn)
+        self.layer_buttons = {}
+        layer_group = QButtonGroup(self)
+        for layer in S.LAYERS:
+            button = W.tool_button(S.LAYER_NAMES[layer], icon="circle", role=theme.SAM3_LAYER_COLORS[layer])
+            button.setProperty("chip", "info")
+            button.setIconSize(QSize(15, 15))
+            button.setCheckable(True)
+            button.setChecked(layer == self.canvas.layer)
+            button.clicked.connect(lambda checked, layer=layer: self.canvas.set_layer(layer))
+            layer_group.addButton(button)
+            self.layer_buttons[layer] = button
+            button.hide()
+            dl.addWidget(button)
+        self.reference_btn = W.tool_button("Kutular", icon="square-dashed",
+                                          tip="Referans kutularını göster veya gizle")
+        self.reference_btn.setProperty("chip", "info")
+        self.reference_btn.setCheckable(True)
+        self.reference_btn.toggled.connect(self.canvas.set_reference_boxes_visible)
+        self.reference_btn.hide()
+        dl.addWidget(self.reference_btn)
+        self.plate_mode_btn = W.tool_button("Tabak sırası", icon="list-tree",
+                                          tip="Tabak maskelerini etiket etiket incele")
+        self.plate_mode_btn.setProperty("chip", "info")
+        self.plate_mode_btn.setCheckable(True)
+        self.plate_mode_btn.toggled.connect(self._toggle_plate_mode)
+        self.plate_mode_btn.hide()
+        dl.addWidget(self.plate_mode_btn)
         dl.addWidget(self.pill)
         dl.addWidget(self.btn_clear_sel)
         dl.addWidget(self.options_label)
@@ -281,7 +319,7 @@ class MainWindow(QMainWindow):
             ic.setFixedSize(16, 16)
             self.panel_icons.append((ic, icon_name))
             row.addWidget(ic)
-            row.addWidget(W.label(title, "panelTitle"))
+            row.addWidget(title)
             row.addStretch()
             if right is not None:
                 row.addWidget(right)
@@ -290,7 +328,8 @@ class MainWindow(QMainWindow):
         self.panel_icons = []
         self.box_count = W.label("", "countPill")
         self.box_count.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        rl.addLayout(section_head("tags", "Bu fotoğraftaki etiketler", self.box_count))
+        self.box_panel_title = W.label("Bu fotoğraftaki etiketler", "panelTitle")
+        rl.addLayout(section_head("tags", self.box_panel_title, self.box_count))
         self.box_list = QListWidget()
         self.box_list.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.box_list.setMouseTracking(True)
@@ -302,7 +341,9 @@ class MainWindow(QMainWindow):
             self.box_list, on_edit=self._edit_box_row, on_delete=self._delete_box_row,
             color_fn=lambda c: self.project.color(c) if self.project else "#888888"))
         self.box_list.currentRowChanged.connect(self.canvas.set_selected)
+        self.box_list.currentRowChanged.connect(lambda row: self.point_mask_btn.setEnabled(0 <= row < len(self.boxes)))
         self.box_list.currentRowChanged.connect(lambda _: self._update_box_buttons())
+        self.box_list.currentRowChanged.connect(lambda _: self.plate_mode and self._update_review())
         self.box_list.itemPressed.connect(lambda _: setattr(self, "list_active", False))
         self.box_list.itemDoubleClicked.connect(lambda _: self.edit_box(self.box_list.currentRow()))
         self.box_empty = W.label("Bu fotoğrafta henüz etiket yok.", "muted", wrap=True)
@@ -313,7 +354,21 @@ class MainWindow(QMainWindow):
         rl.addSpacing(10)
         rl.addWidget(W.hline())
 
+        self.plate_panel = QWidget()
+        plate_layout = QVBoxLayout(self.plate_panel)
+        plate_layout.setContentsMargins(12, 10, 12, 0)
+        self.plate_summary = W.label("", "small", wrap=True)
+        plate_layout.addWidget(self.plate_summary)
+        plate_layout.addStretch()
+        rl.addWidget(self.plate_panel, 2)
+        self.plate_panel.hide()
+
         # ---------- Proje istatistikleri ----------
+        self.food_stats = QWidget()
+        stats_layout = QVBoxLayout(self.food_stats)
+        stats_layout.setContentsMargins(0, 0, 0, 0)
+        stats_layout.setSpacing(0)
+        rl.addWidget(self.food_stats, 2)
         stats_help = W.tool_button(icon="info", role="dim", square=True)
         stats_help.setToolTip("Satıra tıkla: aktif etiket yap.\n"
                               "Yemeğin solundaki oka tıkla: o etiketli fotoğraflar (A / D sadece onlarda gezer).\n"
@@ -321,7 +376,8 @@ class MainWindow(QMainWindow):
                               "Etiket: çizilen her işaretleme. Fotoğraf: o etiketin geçtiği farklı fotoğraf sayısı\n"
                               "(bir fotoğrafta 3 mercimek varsa 3 etiket, 1 fotoğraf).")
         stats_help.setCursor(Qt.CursorShape.WhatsThisCursor)
-        rl.addLayout(section_head("chart-column", "Proje istatistikleri", stats_help, (12, 12, 8, 8)))
+        stats_layout.addLayout(section_head("chart-column", W.label("Proje istatistikleri", "panelTitle"),
+                                            stats_help, (12, 12, 8, 8)))
         cards = QHBoxLayout()
         cards.setContentsMargins(10, 0, 10, 0)
         cards.setSpacing(8)
@@ -331,10 +387,10 @@ class MainWindow(QMainWindow):
                                              short="fotoğraf")
         cards.addWidget(self.card_boxes, 1)
         cards.addWidget(self.card_photos, 1)
-        rl.addLayout(cards)
+        stats_layout.addLayout(cards)
         self.stats_summary = W.label("", "small", wrap=True)
         self.stats_summary.setContentsMargins(13, 6, 12, 2)
-        rl.addWidget(self.stats_summary)
+        stats_layout.addWidget(self.stats_summary)
         self.stats_tree = QTreeWidget()
         self.stats_tree.setHeaderHidden(True)
         self.stats_tree.setColumnCount(1)
@@ -364,7 +420,7 @@ class MainWindow(QMainWindow):
         self._sticky_timer.timeout.connect(self._update_sticky)
         # kaydırırken hemen (aynı karede) güncellensin, yoksa satır bir an kaybolup sonra gelir
         self.stats_tree.verticalScrollBar().valueChanged.connect(self._update_sticky)
-        rl.addWidget(self.stats_tree, 2)
+        stats_layout.addWidget(self.stats_tree, 2)
         self._refresh_panel_icons()
 
         split = QSplitter()
@@ -615,7 +671,7 @@ class MainWindow(QMainWindow):
             "kutu_sil": self.delete_selected_box, "geri_al": self.undo,
             "iptal": self.canvas.cancel, "sifirla": self.clear_selection, "arac": self.canvas.toggle_tool,
             "firca": self.canvas.toggle_brush,
-            "katman": lambda: self.seg_project and self.canvas.toggle_layer(),
+            "katman": lambda: self.seg_project and not self.plate_mode and self.canvas.toggle_layer(),
             "kontrol": self.mark_reviewed,
             "disa_aktar": self.export, "istatistik": self.open_stats, "yenile": self.reload_project,
             "ara": self.focus_search, "ad_kopyala": self.copy_name,
@@ -634,13 +690,15 @@ class MainWindow(QMainWindow):
             for key in self.sel.all_keys() - used:
                 bind(key, lambda k=key: self.on_label_key(k))
 
-        tips = {"arac": self.tool_btn, "katman": self.layer_btn, "kontrol": self.review_btn, "onceki": self.btn_prev, "sonraki": self.btn_next, "sigdir": self.btn_fit,
+        tips = {"arac": self.tool_btn, "kontrol": self.review_btn, "onceki": self.btn_prev,
+                "sonraki": self.btn_next, "sigdir": self.btn_fit,
                 "foto_sil": self.btn_del_img, "sifirla": self.btn_clear_sel,
                 "disa_aktar": self.btn_export, "istatistik": self.btn_stats,
                 "ad_kopyala": self.btn_copy_name}
         for k, btn in tips.items():
             base = btn.toolTip().split("  (")[0]
             btn.setToolTip(base + (f"  ({g[k]})" if g[k] else ""))
+        self._show_layer(self.canvas.layer)
         self.a_refresh.setText("Yenile" + (f"\t{g['yenile']}" if g["yenile"] else ""))
         self._update_status_keys(g)
 
@@ -681,6 +739,11 @@ class MainWindow(QMainWindow):
 
     def _update_active_label(self):
         """Çizim satırındaki aktif etiket rozeti: Hazır / ... seç / Etiket seçilmedi."""
+        self.pill.setVisible(not self.plate_mode)
+        if self.plate_mode:
+            self.btn_clear_sel.hide()
+            self.options_label.hide()
+            return
         sel = self.sel
         if not self.project or not sel or not sel.cls:
             W.prop(self.pill, "pill", "empty")
@@ -1100,6 +1163,8 @@ class MainWindow(QMainWindow):
         self._update_seg_project()
         self.apply_shortcuts()
         self.refresh_image_list()
+        if self.plate_mode and not self._has_pending_plate():
+            self._step_plate(1, pending=True)
         self.refresh_stats()
         self._update_active_label()
         if not self.project.classes:
@@ -1262,11 +1327,14 @@ class MainWindow(QMainWindow):
             labeled += n > 0
             if (mode == 1 and not n) or (mode == 2 and n):
                 continue
-            if mode == 3 and not any(S.missing_poly(b) for b in boxes):
+            if mode == 3 and not any(S.missing_poly(b, two_layers=self.seg_project) for b in boxes):
                 continue
             if mode >= 4:
                 want = {4: ("supheli",), 5: ("supheli", "bekliyor"), 6: ("kontrol",)}.get(mode, ())
-                if S.review_state(boxes) not in want:
+                state = S.review_state(boxes)
+                if mode in (5, 6) and any(S.missing_poly(b, two_layers=True) for b in boxes):
+                    state = "bekliyor"
+                if state not in want:
                     continue
             if query and query not in name.lower():
                 continue
@@ -1331,8 +1399,11 @@ class MainWindow(QMainWindow):
         self.boxes = copy.deepcopy(self.project.get_boxes(name))
         self.canvas.set_image(img, self.boxes)
         self._apply_zoom()
-        self._update_title()
         self.refresh_box_list()
+        if self.plate_mode and self.boxes:
+            self.box_list.setCurrentRow(next((i for i, box in enumerate(self.boxes)
+                                              if S.plate_status(box) == "bekliyor"), 0))
+        self._update_title()
         self._mark_current_photo()
         self.canvas.setFocus()
 
@@ -1345,7 +1416,11 @@ class MainWindow(QMainWindow):
         self.title_label.setToolTip(name)
         self.btn_copy_name.setEnabled(True)
         self._update_review()
-        if self.browse:
+        if self.plate_mode:
+            self.pos_label.setText("")
+            self.btn_prev.setEnabled(bool(self.image_list.count()))
+            self.btn_next.setEnabled(bool(self.image_list.count()))
+        elif self.browse:
             # etikete göre gezinme: sıra o etiketli fotoğraflar içinde
             names = [n for n, _ in self._photos_for(self.browse)]
             i = names.index(name) if name in names else -1
@@ -1384,6 +1459,10 @@ class MainWindow(QMainWindow):
         self.canvas.setFocus()
 
     def step(self, d):
+        if self.plate_mode:
+            if not self._step_plate(d):
+                self.statusBar().showMessage("Sırada bu yönde başka tabak yok.", 3000)
+            return
         if self.browse:
             return self._browse_step(d)
         if not self.image_list.count():
@@ -1419,6 +1498,8 @@ class MainWindow(QMainWindow):
         return names or ([self.current] if self.current else [])
 
     def delete_images(self, names=None):
+        if self.plate_mode:
+            return
         names = names if isinstance(names, list) else self._selected_names()
         if not names:
             return
@@ -1458,8 +1539,10 @@ class MainWindow(QMainWindow):
     # =================================================================
     #  Kutular
     # =================================================================
-    def _save(self):
+    def _save(self, *, refresh_stats=True):
         """Aktif fotoğrafın kutularını diske yazar (otomatik kayıt)."""
+        row = self.box_list.currentRow() if self.plate_mode else -1
+        saved = False
         try:
             self.project.set_boxes(self.current, self.current_image.width(),
                                    self.current_image.height(), copy.deepcopy(self.boxes))
@@ -1467,17 +1550,23 @@ class MainWindow(QMainWindow):
             self._set_save_state(False, str(e))
             self.statusBar().showMessage(f"Kayıt başarısız: {e}", 8000)
         else:
+            saved = True
             if not self.save_ok:
                 self._set_save_state(True)
         self.canvas.set_boxes(self.boxes)
         self.refresh_box_list()
+        if 0 <= row < len(self.boxes):
+            self.box_list.setCurrentRow(row)
         self._refresh_current_list_item()
-        self.refresh_stats()
+        if refresh_stats:
+            self.refresh_stats()
         self._update_review()
+        return saved
 
     def _push_box_undo(self):
         self.undo_stack.append({"tip": "kutu", "resim": self.current, "w": self.current_image.width(),
-                                "h": self.current_image.height(), "kutular": copy.deepcopy(self.boxes)})
+                                "h": self.current_image.height(), "kutular": copy.deepcopy(self.boxes),
+                                "satir": self.box_list.currentRow()})
         del self.undo_stack[:-100]
 
     def undo(self):
@@ -1494,7 +1583,7 @@ class MainWindow(QMainWindow):
             return
         self.project.set_boxes(u["resim"], u["w"], u["h"], u["kutular"])
         if u["resim"] == self.current:
-            row = self.box_list.currentRow()
+            row = u["satir"] if self.plate_mode else self.box_list.currentRow()
             self.boxes = copy.deepcopy(u["kutular"])
             self.canvas.set_boxes(self.boxes)
             self.refresh_box_list()
@@ -1505,6 +1594,8 @@ class MainWindow(QMainWindow):
         else:
             self.current_image = None
             self.refresh_image_list(select=u["resim"])
+            if self.plate_mode and self.current == u["resim"] and 0 <= u["satir"] < len(self.boxes):
+                self.box_list.setCurrentRow(u["satir"])
         self.refresh_stats()
         self.statusBar().showMessage("İşlem geri alındı.", 3000)
 
@@ -1561,6 +1652,9 @@ class MainWindow(QMainWindow):
                                      + (f"  ({key}: geri al)" if key else ""), 3000)
 
     # ---------- poligon (segmentasyon) ----------
+    def _start_point_mask(self):
+        self.canvas.start_point_mask(self.box_list.currentRow())
+
     def _on_tool_changed(self, tool):
         text, icon_name, tip = {
             "kutu": ("Kutu çiz", "square-dashed", "İki tıkla kutu çiz: önce sol üst, sonra sağ alt köşe"),
@@ -1573,6 +1667,11 @@ class MainWindow(QMainWindow):
         g = shortcuts.load_general(self.settings)
         keys = " · ".join(f"{n}: {g[k]}" for k, n in (("arac", "kutu/poligon"), ("firca", "fırça")) if g.get(k))
         self.tool_btn.setToolTip(tip + "\nTıkla: kutu → poligon → fırça" + (f"\n{keys}" if keys else ""))
+        self._update_ellipse_brush()
+
+    def _update_ellipse_brush(self):
+        self.ellipse_brush_btn.setVisible(self.seg_project and self.canvas.layer == "tabak"
+                                         and self.canvas.tool == "firca")
 
     def _on_layer_changed(self, layer):
         self._show_layer(layer)
@@ -1580,19 +1679,29 @@ class MainWindow(QMainWindow):
             self.statusBar().showMessage(f"Düzenlenen katman: {S.LAYER_NAMES[layer]}", 2500)
 
     def _show_layer(self, layer):
-        other = "tabak" if layer == "yemek" else "yemek"
-        self.layer_btn.setText(f"Katman: {S.LAYER_NAMES[layer]}")
+        self._update_ellipse_brush()
+        self.layer_buttons[layer].setChecked(True)
         key = shortcuts.load_general(self.settings).get("katman")
-        self.layer_btn.setToolTip(
-            f"SAM3 etiketlerinde düzenlenen poligon: {S.LAYER_NAMES[layer].lower()}. "
-            f"{S.LAYER_NAMES[other]} kesikli çizgiyle görünür.\nTıkla: {S.LAYER_NAMES[other].lower()} katmanına geç"
-            + (f"  ({key})" if key else ""))
+        for name, button in self.layer_buttons.items():
+            label = S.LAYER_NAMES[name]
+            tip = f"{label} katmanı düzenleniyor." if name == layer else f"{label} katmanını düzenle."
+            button.setToolTip(tip + (f"  ({key}: katman değiştir)" if key else ""))
 
     def _update_seg_project(self):
         """Projede SAM3 çıktısı (iki katmanlı segmentasyon) var mı: katman düğmesi ve SAM3 filtreleri."""
-        self.seg_project = any(S.seg_of(b) is not None
-                               for d in self.project.annotations.values() for b in d["kutular"])
-        self.layer_btn.setVisible(self.seg_project)
+        self.seg_project = self.project.has_sam3()
+        if not self.seg_project:
+            self.canvas.set_layer("yemek")
+        for button in self.layer_buttons.values():
+            button.setVisible(self.seg_project)
+        self.reference_btn.setVisible(self.seg_project)
+        self.plate_mode_btn.setVisible(self.seg_project)
+        active = self.seg_project and self.settings.value("tabak_sirasi", False, type=bool)
+        self.plate_mode_btn.blockSignals(True)
+        self.plate_mode_btn.setChecked(active)
+        self.plate_mode_btn.blockSignals(False)
+        self._set_plate_mode(active)
+        self.canvas.set_reference_boxes_visible(self.seg_project and self.reference_btn.isChecked())
         self._show_layer(self.canvas.layer)
         mode = self.filter.currentIndex()
         self.filter.blockSignals(True)
@@ -1603,37 +1712,218 @@ class MainWindow(QMainWindow):
         self.filter.setCurrentIndex(mode if mode < self.filter.count() else 0)
         self.filter.blockSignals(False)
 
-    def _update_review(self):
-        """Üstteki SAM3 kontrol durumu düğmesi (aktif fotoğraf)."""
-        st = S.review_state(self.boxes) if self.current else None
-        self.review_btn.setVisible(st is not None)
-        if st is None:
+    def _set_plate_mode(self, active):
+        self.plate_mode = active
+        self.canvas.set_plate_review(active)
+        self.layer_buttons["yemek"].setVisible(self.seg_project and not active)
+        self.btn_del_img.setEnabled(not active and self.project is not None)
+        self.box_panel_title.setText("Bu fotoğraftaki tabaklar" if active else "Bu fotoğraftaki etiketler")
+        self.food_stats.setVisible(not active)
+        self.plate_panel.setVisible(active)
+        self._update_active_label()
+        self.btn_prev.setToolTip("Önceki etiket" if active else "Önceki fotoğraf")
+        self.btn_next.setToolTip("Sonraki etiket" if active else "Sonraki fotoğraf")
+        self.box_list.itemDelegate().mask_only = active
+        self.box_list.viewport().update()
+
+    def _toggle_plate_mode(self, active):
+        row = self.box_list.currentRow()
+        self.settings.setValue("tabak_sirasi", active)
+        self._set_plate_mode(active)
+        if active:
+            if self.browse:
+                self.end_browse()
+            self.zoom_key = None
+            self._apply_zoom()
+            self.search.clear()
+            self.filter.setCurrentIndex(0)
+            self.refresh_box_list()
+            self._step_plate(1, pending=True)
+        else:
+            self.refresh_box_list()
+            if 0 <= row < len(self.boxes):
+                self.box_list.setCurrentRow(row)
+        self._update_title()
+        self._update_review()
+
+    def _has_pending_plate(self):
+        i = self.box_list.currentRow()
+        return 0 <= i < len(self.boxes) and S.plate_status(self.boxes[i]) == "bekliyor"
+
+    def _step_plate(self, direction, *, pending=False):
+        """Listedeki fotoğrafların içindeki etiket sırasıyla gez."""
+        here = self.image_list.currentRow(), self.box_list.currentRow()
+        positions = []
+        for row in range(self.image_list.count()):
+            name = self.image_list.item(row).data(Qt.ItemDataRole.UserRole)
+            boxes = self.boxes if name == self.current else self.project.get_boxes(name)
+            for i, box in enumerate(boxes):
+                state = S.plate_status(box)
+                if state == "bekliyor" or (not pending and state == "kontrol"):
+                    positions.append((row, i))
+        if direction > 0:
+            divide = bisect_right(positions, here)
+            candidates = positions[divide:]
+            if pending:
+                candidates += positions[:divide]     # atlanan etiketler için sıranın başına dön
+        else:
+            candidates = reversed(positions[:bisect_left(positions, here)])
+        for row, i in candidates:
+            item = self.image_list.item(row)
+            self.image_list.setCurrentRow(row)
+            if self.current == item.data(Qt.ItemDataRole.UserRole):
+                self.box_list.setCurrentRow(i)
+                self.box_list.scrollToItem(self.box_list.item(i))
+                self.canvas.setFocus()
+                return True
+        return False
+
+    def _update_plate_review(self):
+        i = self.box_list.currentRow()
+        active = self.current is not None and 0 <= i < len(self.boxes)
+        self.review_btn.setVisible(active)
+        self.no_plate_btn.setVisible(active)
+        if not active:
             return
-        key = shortcuts.load_general(self.settings).get("kontrol")
+        b = self.boxes[i]
+        st = S.plate_status(b)
+        self.no_plate_btn.setText("Tabak yok işaretini kaldır" if st == "yok" else "Tabak yok")
         if st == "kontrol":
+            text, icon, tip = "Onaylı", "circle-check", "Tıkla: tabak onayını kaldır"
+        elif st == "yok":
+            text, icon, tip = "Tabak yok", "circle", "K: sıradaki bekleyen tabağa geç"
+        elif S.rings_of(b, "tabak"):
+            text, icon, tip = "Onayla ve ilerle", "circle-check", "K: bu tabağı onayla ve sıradaki etikete geç"
+        else:
+            text, icon, tip = "Maskeyi çiz", "pentagon", "K: mevcut etikete tabak poligonu çiz"
+        self._display_review(st, f"Tabak {i + 1}/{len(self.boxes)} · {text}", icon, tip)
+
+    def _set_plate_status(self, state):
+        i = self.box_list.currentRow()
+        if not (self.current_image is not None and 0 <= i < len(self.boxes)):
+            return False
+        if self.canvas.draft is not None or self.canvas.vedit is not None or self.canvas.brush is not None:
+            self.statusBar().showMessage("Önce açık çizimi bitir veya Esc ile iptal et.", 3000)
+            return False
+        old = copy.deepcopy(self.boxes[i])
+        self._push_box_undo()
+        b = self.boxes[i]
+        if S.seg_of(b) is None:
+            b[S.SEG] = S.new_seg("yemek", b.pop("poligonlar", []))
+        seg = b[S.SEG]
+        seg["tabak_durumu"] = state
+        if state == "bekliyor":
+            seg["kontrol_edildi"] = False
+        if self._save(refresh_stats=False):
+            return True
+        self.boxes[i] = old
+        self.undo_stack.pop()
+        self.canvas.set_boxes(self.boxes)
+        self.refresh_box_list()
+        self.box_list.setCurrentRow(i)
+        return False
+
+    def _toggle_no_plate(self):
+        i = self.box_list.currentRow()
+        if not (self.plate_mode and 0 <= i < len(self.boxes)):
+            return
+        restore = S.plate_status(self.boxes[i]) == "yok"
+        if self._set_plate_status("bekliyor" if restore else "yok") and not restore:
+            self._advance_plate_review()
+
+    def _advance_plate_review(self):
+        if not self._step_plate(1, pending=True):
+            self.statusBar().showMessage("Bu listede bekleyen tabak kalmadı.", 5000)
+
+    def _mark_plate_reviewed(self):
+        i = self.box_list.currentRow()
+        if not self._has_pending_plate():
+            self._advance_plate_review()
+            return
+        if not S.rings_of(self.boxes[i], "tabak"):
+            if self.canvas.draft is None:
+                self.canvas.start_polygon(i, "bastan")
+        elif self._set_plate_status("kontrol"):
+            self._advance_plate_review()
+
+    def _update_review(self):
+        """Üstteki SAM3 kontrol durumu düğmesini güncelle."""
+        if self.plate_mode:
+            self._update_plate_review()
+            return
+        self.no_plate_btn.hide()
+        st = S.review_state(self.boxes) if self.current else None
+        incomplete = sum(S.missing_poly(b, two_layers=True) for b in self.boxes) if self.current and self.seg_project else 0
+        self.review_btn.setVisible(st is not None or incomplete > 0)
+        if st is None and not incomplete:
+            return
+        if incomplete:
+            st = "supheli"
+            text, icon_name = f"Maskesi eksik: {incomplete} etiket", "triangle-alert"
+            tip = "Tıkla: mevcut etikete eksik yemek veya tabak maskesini çiz"
+        elif st == "kontrol":
             text, icon_name, tip = "Kontrol edildi", "circle-check", "Tıkla: işareti kaldır"
         else:
             sus = sorted({r for b in self.boxes for r in S.suspects(b)})
             text = "Şüpheli: " + ", ".join(sus) if st == "supheli" else "Kontrol bekliyor"
             icon_name = "triangle-alert" if st == "supheli" else "circle"
             tip = "Maskeler doğruysa (ya da düzelttiysen) tıkla: kontrol edildi, sonraki fotoğrafa geç"
+        self._display_review(st, text, icon_name, tip)
+
+    def _display_review(self, st, text, icon_name, tip):
+        key = shortcuts.load_general(self.settings).get("kontrol")
         fm = self.review_btn.fontMetrics()
         self.review_btn.setText(fm.elidedText(text, Qt.TextElideMode.ElideRight, 320))
-        self.review_btn.setToolTip(f"SAM3 · {text}\n{tip}" + (f"  ({key})" if key else ""))
+        self.review_btn.setToolTip(f"{text}\n{tip}" + (f"  ({key})" if key else ""))
         self.review_btn.setProperty("review", st)
         W.set_icon(self.review_btn, icon_name, {"kontrol": "good", "supheli": "warn"}.get(st, "ink"))
         theme.repolish(self.review_btn)
 
     def toggle_review(self):
-        """Üstteki düğme: işaretliyse kaldırır, değilse işaretleyip sonrakine geçer."""
-        if S.review_state(self.boxes) == "kontrol":
+        """Üstteki düğme: eksik maskeyi çiz, kontrolü tamamla veya işareti kaldır."""
+        if self.plate_mode:
+            i = self.box_list.currentRow()
+            if 0 <= i < len(self.boxes) and S.plate_status(self.boxes[i]) == "kontrol":
+                self._set_plate_status("bekliyor")
+            else:
+                self._mark_plate_reviewed()
+            return
+        if S.review_state(self.boxes) == "kontrol" and not any(S.missing_poly(b, two_layers=True) for b in self.boxes):
             self._set_reviewed(False)
         else:
             self.mark_reviewed()
 
+    def _draw_missing_mask(self, indices):
+        i = self.box_list.currentRow()
+        if i not in indices:
+            i = indices[0]
+        layer = self.canvas.layer
+        box = self.boxes[i]
+        if layer == "tabak" and S.plate_status(box) == "yok":
+            layer = "yemek"
+        elif S.rings_of(box, layer):
+            layer = "tabak" if layer == "yemek" else "yemek"
+        self.canvas.set_layer(layer)
+        self.box_list.setCurrentRow(i)
+        self.canvas.start_polygon(i, "bastan")
+
     def mark_reviewed(self):
-        """K: fotoğraftaki SAM3 etiketleri kontrol edildi, sonraki fotoğrafa geçilir."""
+        """K: seçili inceleme akışında maskeyi çiz ya da onayla."""
+        if self.canvas.draft and self.canvas.draft["mode"] == "sam":
+            self.statusBar().showMessage("Maskeyi Enter ile kaydet veya Esc ile iptal et.", 3000)
+            return
+        if self.plate_mode:
+            if self.current_image is not None:
+                self._mark_plate_reviewed()
+            return
         if self.current is None or self.current_image is None:
+            return
+        incomplete = []
+        if self.seg_project:
+            incomplete = [i for i, b in enumerate(self.boxes) if S.missing_poly(b, two_layers=True)]
+        if incomplete:
+            if self.canvas.draft is None:
+                self._draw_missing_mask(incomplete)
             return
         if S.review_state(self.boxes) is None:
             self.statusBar().showMessage("Bu fotoğrafta SAM3 etiketi yok.", 3000)
@@ -1646,8 +1936,8 @@ class MainWindow(QMainWindow):
         row = visible.index(self.current) if self.current in visible else -1
         nxt = visible[row + 1] if 0 <= row < len(visible) - 1 else None
         self._set_reviewed(True)
-        if self.filter.currentIndex() in (4, 5):
-            # kontrol edilen fotoğraf bu filtreden çıkar: liste yenilenip sıradakine geçilir
+        if self.filter.currentIndex() in (3, 4, 5):
+            # maskeleri tamamlanan ve kontrol edilen fotoğraf bu filtrelerden çıkar
             self.current_image = None
             self.refresh_image_list(select=nxt)
         elif nxt or self.browse:
@@ -1661,6 +1951,8 @@ class MainWindow(QMainWindow):
             seg = S.seg_of(b)
             if seg is not None:
                 seg["kontrol_edildi"] = value
+                if value and seg.get("tabak_durumu") == "bekliyor" and S.rings_of(b, "tabak"):
+                    seg["tabak_durumu"] = "kontrol"
         self._save()
         self.statusBar().showMessage("Kontrol edildi olarak işaretlendi." if value else "Kontrol işareti kaldırıldı.",
                                      3000)
@@ -1696,14 +1988,18 @@ class MainWindow(QMainWindow):
         self._push_box_undo()
         b = self.boxes[i]
         layer = self.canvas.layer
-        if self.seg_project and S.seg_of(b) is None and not b.get("poligonlar") and rings:
-            b[S.SEG] = S.new_seg(layer, [])          # SAM3 projesinde poligonsuz kutu da aynı biçime geçer
+        if self.seg_project and S.seg_of(b) is None:
+            b[S.SEG] = S.new_seg("yemek", b.pop("poligonlar", []))
         S.set_rings(b, rings, layer)
+        seg = S.seg_of(b)
+        if seg is not None:
+            seg["kontrol_edildi"] = False
         self._save()
         self.box_list.setCurrentRow(i)
         key = shortcuts.load_general(self.settings)["geri_al"]
         what = f"{S.LAYER_NAMES[layer]} poligonu" if S.seg_of(b) is not None else "Poligon"
-        self.statusBar().showMessage(f"{what} güncellendi: {box_label(b)}"
+        name = plate_label(i) if self.plate_mode else box_label(b)
+        self.statusBar().showMessage(f"{what} güncellendi: {name}"
                                      + (f"  ({key}: geri al)" if key else ""), 3000)
 
     def remove_polygon(self, i):
@@ -1712,7 +2008,7 @@ class MainWindow(QMainWindow):
             self.on_polygon_changed(i, [])
 
     def edit_box(self, i):
-        if not (0 <= i < len(self.boxes)):
+        if self.plate_mode or not (0 <= i < len(self.boxes)):
             return
         res = self._ask_label(current=self.boxes[i])
         if res is None:
@@ -1731,13 +2027,15 @@ class MainWindow(QMainWindow):
         self.delete_box(i)
 
     def delete_box(self, i):
-        if not (0 <= i < len(self.boxes)):
+        if self.plate_mode or not (0 <= i < len(self.boxes)):
             return
         self._push_box_undo()
         del self.boxes[i]
         self._save()
 
     def delete_selected_box(self):
+        if self.plate_mode:
+            return
         if self.list_active:
             self.delete_images()      # onay penceresi delete_images içinde
             return
@@ -1746,16 +2044,18 @@ class MainWindow(QMainWindow):
     def on_box_menu(self, i, pos):
         self.box_list.setCurrentRow(i)
         m = QMenu(self)
-        a_edit = m.addAction("Etiketi düzenle")
-        W.set_icon(a_edit, "pencil")
+        a_edit = None
+        if not self.plate_mode:
+            a_edit = m.addAction("Etiketi düzenle")
+            W.set_icon(a_edit, "pencil")
         mod = shortcuts.load_edit_modifier(self.settings)
         if not (0 <= i < len(self.boxes)):
             return
         layer = self.canvas.layer
-        sam = S.seg_of(self.boxes[i]) is not None
+        two_layers = self.seg_project or S.seg_of(self.boxes[i]) is not None
         poly = bool(S.rings_of(self.boxes[i], layer))
-        name = f"{S.LAYER_NAMES[layer]} poligonu" if sam else "Poligon"      # SAM3: düzenlenen katman
-        acc = f"{S.LAYER_NAMES[layer]} poligonunu" if sam else "Poligonu"
+        name = f"{S.LAYER_NAMES[layer]} poligonu" if two_layers else "Poligon"
+        acc = f"{S.LAYER_NAMES[layer]} poligonunu" if two_layers else "Poligonu"
         acts = {}
 
         def add(text, icon_name, fn):
@@ -1763,18 +2063,19 @@ class MainWindow(QMainWindow):
             W.set_icon(a, icon_name)
             acts[a] = fn
 
+        add("Noktayla maskele", "pentagon", self._start_point_mask)
         if poly:
             add(f"{acc} düzenle (noktalar)\t{mod} + sürükle", "pentagon", lambda: self.canvas.arm_edit(i))
             add("Bir kısmını yeniden çiz", "pencil", lambda: self.canvas.start_polygon(i, "bolum"))
             add("Parça ekle", "plus", lambda: self.canvas.start_polygon(i, "parca"))
             add(f"{acc} baştan çiz", "pentagon", lambda: self.canvas.start_polygon(i, "bastan"))
-            add(f"{acc} sil" if sam else "Poligonu kaldır (kutu kalsın)", "x", lambda: self.remove_polygon(i))
-        if not poly or sam:
-            add(f"Kutuyu düzenle (kenar / köşe)" + ("" if sam else f"\t{mod} + sürükle"), "square-dashed",
-                lambda: self.canvas.arm_edit(i, box=sam))
+            add(f"{acc} sil" if two_layers else "Poligonu kaldır (kutu kalsın)", "x", lambda: self.remove_polygon(i))
+        if not self.plate_mode and (not poly or two_layers):
+            add("Kutuyu düzenle (kenar / köşe)" + ("" if two_layers else f"\t{mod} + sürükle"), "square-dashed",
+                lambda: self.canvas.arm_edit(i, box=two_layers))
         if not poly:
             add(f"{name} çiz", "pentagon", lambda: self.canvas.start_polygon(i, "bastan"))
-        if sam:
+        if two_layers and not self.plate_mode:
             other = "tabak" if layer == "yemek" else "yemek"
             key = shortcuts.load_general(self.settings)["katman"]
             add(f"{S.LAYER_NAMES[other]} katmanına geç" + (f"\t{key}" if key else ""), "layers",
@@ -1782,10 +2083,14 @@ class MainWindow(QMainWindow):
         a_brush = m.addAction("Fırçayla düzelt (boya / sil)")
         W.set_icon(a_brush, "brush")
         acts[a_brush] = lambda: (self.canvas.set_tool("firca"), self.box_list.setCurrentRow(i))
-        m.addSeparator()
-        a_del = m.addAction("Etiketi sil")
-        W.set_icon(a_del, "trash-2")
+        a_del = None
+        if not self.plate_mode:
+            m.addSeparator()
+            a_del = m.addAction("Etiketi sil")
+            W.set_icon(a_del, "trash-2")
         chosen = m.exec(pos)
+        if chosen is None:
+            return
         if chosen == a_edit:
             self.edit_box(i)
         elif chosen in acts:
@@ -1796,7 +2101,15 @@ class MainWindow(QMainWindow):
     def refresh_box_list(self):
         self.box_list.blockSignals(True)
         self.box_list.clear()
-        for b in self.boxes if self.project else []:
+        boxes = self.boxes if self.project else []
+        for i, b in enumerate(boxes):
+            if self.plate_mode:
+                title = plate_label(i)
+                it = QListWidgetItem(title)
+                it.setData(Qt.ItemDataRole.UserRole, b)
+                it.setToolTip(f"{title} · {plate_note(b)}\nTıkla: tabağı seç")
+                self.box_list.addItem(it)
+                continue
             it = QListWidgetItem(box_label(b))
             it.setData(Qt.ItemDataRole.UserRole, b)
             tip = box_label(b)
@@ -1805,13 +2118,16 @@ class MainWindow(QMainWindow):
                 sus = S.suspects(b)
                 tip += ("\nSAM3: kontrol edildi" if seg.get("kontrol_edildi")
                         else "\nSAM3 şüpheli: " + ", ".join(sus) if sus else "\nSAM3: kontrol bekliyor")
-                empty = [S.LAYER_NAMES[k].lower() for k in S.LAYERS if not seg.get(k)]
+            if self.seg_project or seg is not None:
+                empty = [S.LAYER_NAMES[k].lower() for k in S.LAYERS if not S.rings_of(b, k)
+                         and not (k == "tabak" and S.plate_status(b) == "yok")]
                 if empty:
                     tip += f"\nPoligonu yok: {', '.join(empty)}"
             it.setToolTip(tip + "\nTıkla: seç · Çift tıkla: düzenle")
             self.box_list.addItem(it)
         self.box_list.blockSignals(False)
         self.canvas.set_selected(-1)
+        self.point_mask_btn.setEnabled(False)
         n = self.box_list.count()
         # liste içeriği kadar uzasın (en fazla 5 satır), kalan yer istatistiğe kalsın
         self._size_box_list()
@@ -1819,7 +2135,13 @@ class MainWindow(QMainWindow):
         self.box_count.setVisible(bool(self.current))
         self.box_list.setVisible(n > 0)
         self.box_empty.setVisible(n == 0)
-        self.box_empty.setText("Bu fotoğrafta henüz etiket yok." if self.current else "Açık fotoğraf yok.")
+        empty = "Bu fotoğrafta tabak etiketi yok." if self.plate_mode else "Bu fotoğrafta henüz etiket yok."
+        self.box_empty.setText(empty if self.current else "Açık fotoğraf yok.")
+        if self.plate_mode:
+            states = [S.plate_status(b) for b in boxes]
+            self.plate_summary.setText(f"{states.count('kontrol')} onaylı · "
+                                       f"{states.count('bekliyor')} bekliyor · "
+                                       f"{states.count('yok')} tabak yok" if states else "")
         self._update_box_buttons()
 
     def _update_box_buttons(self):
@@ -1859,6 +2181,9 @@ class MainWindow(QMainWindow):
 
     def _fit_panel(self):
         if not self.project:
+            return
+        if self.plate_mode:
+            self._set_compact(False)
             return
         for compact in (False, True):
             self._set_compact(compact)

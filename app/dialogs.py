@@ -488,8 +488,7 @@ class ExportDialog(QDialog):
         task_group = QButtonGroup(self)
         task_group.addButton(self.y_det)
         task_group.addButton(self.y_seg)
-        from . import segment as S
-        has_sam = any(S.seg_of(b) is not None for d in project.annotations.values() for b in d["kutular"])
+        has_sam = project.has_sam3()
         has_poly = has_sam or any(b.get("poligonlar") for d in project.annotations.values() for b in d["kutular"])
         (self.y_seg if has_poly else self.y_det).setChecked(True)
         trow.addWidget(self.y_det)

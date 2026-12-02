@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (QBoxLayout, QFrame, QHBoxLayout, QLabel, QStyle, 
                                QStyleOptionViewItem, QToolTip, QWidget)
 
 from . import icons, theme
+from .imageutil import plate_note
 from .widgets import (ROLE_COUNT, ROLE_DOT, ROLE_EXPANDABLE, ROLE_KBD, ROLE_KIND, ROLE_PHOTOS,
                       ROLE_SHARE, ROLE_STATE, ROLE_ZOOM, draw_kbd, label)
 
@@ -93,6 +94,7 @@ class BoxDelegate(QStyledItemDelegate):
         self.on_delete = on_delete
         self.color_fn = color_fn
         self.compact = False
+        self.mask_only = False
 
     @property
     def row_h(self):
@@ -120,7 +122,7 @@ class BoxDelegate(QStyledItemDelegate):
         p.save()
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         r = self._card(option)
-        color = QColor(self.color_fn(box.get("sinif", "")))
+        color = QColor(theme.SAM3_LAYER_COLORS["tabak"] if self.mask_only else self.color_fn(box.get("sinif", "")))
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
         hover = bool(option.state & QStyle.StateFlag.State_MouseOver)
         if selected:
@@ -140,12 +142,18 @@ class BoxDelegate(QStyledItemDelegate):
         p.setBrush(color)
         p.drawEllipse(QPointF(r.left() + 16, cy), 5, 5)
 
-        values = [v for v in box.get("attributeler", {}).values() if v]
-        main = " · ".join(pretty(v) for v in values) or pretty(box.get("sinif", ""))
-        sub = pretty(box.get("sinif", "")) if values else "Seçenek seçilmedi"
-        edit_r, _ = self._buttons(option)
+        if self.mask_only:
+            main = index.data(Qt.ItemDataRole.DisplayRole)
+            sub = plate_note(box)
+            sub_color = "warn" if sub == "Maske eksik" else "dim"
+        else:
+            values = [v for v in box.get("attributeler", {}).values() if v]
+            main = " · ".join(pretty(v) for v in values) or pretty(box.get("sinif", ""))
+            sub = pretty(box.get("sinif", "")) if values else "Seçenek seçilmedi"
+            sub_color = "dim" if values else "warn"
+        right = r.right() if self.mask_only else self._buttons(option)[0].left()
         x = r.left() + 30
-        w = edit_r.left() - 8 - x
+        w = right - 8 - x
         if self.compact:     # tek satır: "Ana yemek  Diger"
             p.setFont(theme.ui_font(12.5, QFont.Weight.Bold))
             p.setPen(theme.qc("ink"))
@@ -153,7 +161,7 @@ class BoxDelegate(QStyledItemDelegate):
             mw = p.fontMetrics().horizontalAdvance(main_s)
             p.drawText(QRectF(x, r.top(), mw + 2, r.height()), Qt.AlignmentFlag.AlignVCenter, main_s)
             p.setFont(theme.ui_font(11))
-            p.setPen(theme.qc("dim") if values else theme.qc("warn"))
+            p.setPen(theme.qc(sub_color))
             rest = w - mw - 8
             if rest > 20:
                 p.drawText(QRectF(x + mw + 8, r.top(), rest, r.height()), Qt.AlignmentFlag.AlignVCenter,
@@ -165,13 +173,15 @@ class BoxDelegate(QStyledItemDelegate):
         p.setPen(theme.qc("ink"))
         p.drawText(QRectF(x, r.top() + 5, w, 20), Qt.AlignmentFlag.AlignVCenter, _elide(p, main, w))
         p.setFont(theme.ui_font(11))
-        p.setPen(theme.qc("dim") if values else theme.qc("warn"))
+        p.setPen(theme.qc(sub_color))
         p.drawText(QRectF(x, r.top() + 24, w, 16), Qt.AlignmentFlag.AlignVCenter, _elide(p, sub, w))
 
         self._paint_buttons(p, option, selected)
         p.restore()
 
     def _paint_buttons(self, p, option, selected):
+        if self.mask_only:
+            return
         icon = 13 if self.compact else 14
         for rect, name in zip(self._buttons(option), ("pencil", "trash-2")):
             p.setPen(QPen(theme.qc("line"), 1))
@@ -182,7 +192,7 @@ class BoxDelegate(QStyledItemDelegate):
             p.drawPixmap(int(rect.center().x() - icon / 2), int(rect.center().y() - icon / 2), pm)
 
     def editorEvent(self, event, model, option, index):
-        if event.type() in (QEvent.Type.MouseButtonRelease, QEvent.Type.MouseButtonDblClick):
+        if not self.mask_only and event.type() in (QEvent.Type.MouseButtonRelease, QEvent.Type.MouseButtonDblClick):
             pos = event.position()
             edit_r, del_r = self._buttons(option)
             if edit_r.contains(pos) or del_r.contains(pos):
@@ -192,6 +202,8 @@ class BoxDelegate(QStyledItemDelegate):
         return super().editorEvent(event, model, option, index)
 
     def helpEvent(self, event, view, option, index):
+        if self.mask_only:
+            return super().helpEvent(event, view, option, index)
         edit_r, del_r = self._buttons(option)
         pos = QPointF(event.pos())
         if edit_r.contains(pos) or del_r.contains(pos):

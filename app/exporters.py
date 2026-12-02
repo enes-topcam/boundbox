@@ -59,6 +59,7 @@ class Exporter:
             images = images[:limit]
         self.images = images
         self._sizes = {}
+        self.sam_project = project.has_sam3()
 
     def size(self, image):
         ann = self.p.annotations.get(image)
@@ -68,18 +69,20 @@ class Exporter:
             self._sizes[image] = image_size(self.p.image_path(image))
         return self._sizes[image]
 
-    def has_sam(self):
-        return any(S.seg_of(b) is not None for i in self.images for b in self.p.get_boxes(i))
-
     def boxes(self, image):
         """Dışa aktarılacak kutular: SAM3 kutuları seçilen maskeyle sıradan poligonlu kutuya çevrilir."""
         out = []
         for b in self.p.get_boxes(image):
+            no_plate = S.plate_status(b) == "yok"
+            if self.seg_layer == "tabak" and no_plate:
+                continue
             if S.seg_of(b) is None:
-                out.append(b)
+                out.append(S.export_box(b, "tabak") if self.sam_project and self.seg_layer == "tabak" else b)
                 continue
             if self.seg_layer == "ikisi":
                 out.append(S.export_box(b, "yemek"))
+                if no_plate:
+                    continue
                 t = S.export_box(b, "tabak")
                 t["sinif"], t["attributeler"] = S.TABAK_CLASS, {}
                 t["_tabak"] = True
@@ -90,7 +93,7 @@ class Exporter:
 
     def class_names(self):
         names = self.p.class_names()
-        if self.seg_layer == "ikisi" and S.TABAK_CLASS not in names and self.has_sam():
+        if self.seg_layer == "ikisi" and S.TABAK_CLASS not in names and self.sam_project:
             names = names + [S.TABAK_CLASS]
         return names
 
@@ -162,8 +165,9 @@ class Exporter:
     # ---------- YOLO ----------
     def yolo_names(self):
         """YOLO sınıf listesi ve kutu -> sınıf id eşlemesi."""
+        classes = self.class_names() if self.yolo_task == "seg" else self.p.class_names()
         if self.yolo_mode == "sinif":
-            names = self.class_names()
+            names = classes
             return names, lambda b: names.index(b["sinif"]) if b["sinif"] in names else None
 
         names, key_to_id = [], {}
@@ -175,7 +179,7 @@ class Exporter:
                 names.append("_".join(key))
         attr_order = {c["ad"]: [a["ad"] for a in c["attributeler"] if a["secenekler"]] for c in self.p.classes}
         tabak_id = None
-        if S.TABAK_CLASS in self.class_names() and S.TABAK_CLASS not in attr_order:
+        if S.TABAK_CLASS in classes and S.TABAK_CLASS not in attr_order:
             tabak_id = len(names)
             names.append(S.TABAK_CLASS)
 
@@ -203,7 +207,7 @@ class Exporter:
             splits = {"train": sorted(shuffled[n_val:]), "val": sorted(shuffled[:n_val])}
 
         skipped = 0
-        no_poly = 0
+        rectangle_fallbacks = 0
         empty = 0
         seg = self.yolo_task == "seg"
         for split, imgs in splits.items():
@@ -212,18 +216,19 @@ class Exporter:
             for img in imgs:
                 w, h = self.size(img)
                 lines = []
-                for b in self.boxes(img):
+                boxes = self.boxes(img) if seg else self.p.get_boxes(img)
+                for b in boxes:
                     cid = lookup(b)
                     if cid is None:
                         skipped += 1
                         continue
-                    if seg and b.get("_maske_bos"):
-                        empty += 1               # SAM3 maskesi boş: kutu dikdörtgeni eğitimi bozar
-                        continue
                     if seg:
                         rings = S.rings_of(b)
                         if not rings:
-                            no_poly += 1
+                            if self.sam_project:
+                                empty += 1
+                                continue
+                            rectangle_fallbacks += 1
                         ring = S.merge_rings(rings) if rings else S.box_rect_ring(b)
                         coords = " ".join(f"{min(max(x / w, 0), 1):.6f} {min(max(y / h, 0), 1):.6f}"
                                           for x, y in ring)
@@ -246,10 +251,10 @@ class Exporter:
         if skipped:
             self.warnings.append(f"YOLO: {skipped} kutu atlandı (attribute'u seçilmemiş).")
         if empty:
-            self.warnings.append(f"YOLO-seg: {empty} SAM3 etiketinin seçilen maskesi boş, yazılmadı "
+            self.warnings.append(f"YOLO-seg: Seçilen maskesi olmayan {empty} etiket yazılmadı "
                                  "(soldaki 'Poligonu eksik olanlar' filtresiyle bulabilirsin).")
-        if no_poly:
-            self.warnings.append(f"YOLO-seg: {no_poly} etiketin poligonu yok, kutu dikdörtgeni poligon olarak "
+        if rectangle_fallbacks:
+            self.warnings.append(f"YOLO-seg: {rectangle_fallbacks} etiketin poligonu yok, kutu dikdörtgeni poligon olarak "
                                  "yazıldı (soldaki 'Poligonu eksik olanlar' filtresiyle bulabilirsin).")
 
     # ---------- Pascal VOC XML ----------

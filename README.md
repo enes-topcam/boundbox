@@ -37,14 +37,16 @@ pip install -r requirements.txt
 python main.py
 ```
 
-Windows'ta `baslat.bat` dosyasına çift tıklayarak da açabilirsin.
+Windows'ta `baslat.bat` dosyasına çift tıklayarak da açabilirsin. Noktayla maskeleme aracı için kaynak kod
+ortamına `pip install -r requirements-sam.txt` ile model bağımlılıklarını kur. SAM 2.1 ağırlıkları ilk kullanımda indirilebilir.
 
 ## Kısayollar
 
 | Tuş | İşlem |
 |---|---|
-| A / D | Önceki / sonraki fotoğraf |
+| A / D | Önceki / sonraki fotoğraf veya Tabak sırası açıkken etiket |
 | F | Sığdır |
+| Fare tekerleği | Yakınlaştırırken imlecin gösterdiği noktayı yumuşakça merkeze yaklaştır |
 | Del | Seçili kutuyu sil (soldaki listede fotoğraf seçiliyken: fotoğrafı sil, onay sorar) |
 | Ctrl+Del | Fotoğrafı sil |
 | Ctrl+Z | Geri al |
@@ -53,7 +55,7 @@ Windows'ta `baslat.bat` dosyasına çift tıklayarak da açabilirsin.
 | P | Çizim aracı: kutu / poligon |
 | B | Fırça aç / kapat ([ ] ya da Ctrl + tekerlek: boyut) |
 | T | SAM3 projesinde düzenlenen katman: yemek / tabak |
-| K | SAM3 projesinde fotoğraf kontrol edildi, sonrakine geç |
+| K | SAM3 projesinde eksik maskeyi çiz veya kontrolü tamamla |
 | X | Seçimi sıfırla |
 | Ctrl+E | Dışa aktar |
 | Ctrl+I | İstatistik penceresi |
@@ -90,6 +92,9 @@ Elle düzelttiğin poligonların üstüne varsayılan olarak yazılmaz; aynı ç
 
 Düzeltme:
 
+- **Noktayla maskele**: etiketi seç, aracı aç ve cismin içine tıkla. SAM 2.1 seçili katman için bir maske önerir.
+  Dahil edilecek bölgeye tıkla, çıkarılacak bölgeye **Shift+tık** yap. Sağ tık veya Backspace son ipucunu kaldırır.
+  **Enter** önizlemeyi kaydeder, **Esc** iptal eder. Tabak sırasında **K** kaydedilmiş maskeyi onaylar.
 - **Nokta taşı**: Shift basılıyken noktayı sürükle (ya da tıkla, götür, tıkla)
 - **Nokta ekle**: Shift basılıyken çizginin üstüne tıkla (sürüklersen ekleyip yerleştirir)
 - **Nokta sil**: Shift basılıyken noktaya sağ tık
@@ -105,6 +110,8 @@ Düzeltme:
   Seçili etiketi boyar (sağdaki listeden ya da sağ tık > **Fırçayla düzelt**); seçili yoksa boyamaya başladığın
   yerdeki etikete ekler, boş yerde yeni etiket açar. Esc hedefi bırakır. Boyut: **[ ]** ya da Ctrl + tekerlek.
   Boyanan alan bırakınca poligona çevrilir; yani fırça ve nokta düzenleme aynı etiket üstünde birlikte kullanılabilir.
+- **Eliptik düzeltme**: Tabak katmanında fırça açıkken üstteki düğmeye tıkla. Pürüzlü kenarın üzerinden geçip
+  fareyi bırakınca fırçanın değdiği bölüm yumuşar. Düğmeye tekrar tıklayarak normal fırçaya dön.
 - Soldaki **Poligonu eksik olanlar** filtresi, poligonu olmayan etiketi kalan fotoğrafları gösterir.
 
 ### SAM3 projesi (tabak + yemek)
@@ -118,20 +125,27 @@ SAM3 betiğinin çıktısı projenin kendi `annotations/*.json` dosyalarıdır; 
 
 Bu klasörü (fotoğraflar `images/` içinde) **Proje aç** ile açman yeter; biçim olduğu gibi okunup yazılır.
 
-- **Katman** (çizim şeridindeki "Katman: Yemek" düğmesi ya da **T**): bütün düzeltme araçları (nokta, bölüm,
-  fırça, baştan çiz) seçili katmanı düzenler; öbür katman kesikli çizgiyle görünür. Kutu poligona bağlı değildir,
-  sağ tık > **Kutuyu düzenle** ile ayrıca düzeltilir.
-- **Kontrol**: üstteki durum düğmesi fotoğrafın durumunu gösterir (Şüpheli: neden / Kontrol bekliyor / Kontrol edildi).
-  Maskeler doğruysa ya da düzelttikten sonra **K**: fotoğraftaki etiketler `kontrol_edildi: true` olur, sonrakine geçilir.
+- **Katman**: çizim şeridinden **Yemek** (mavi) veya **Tabak** (turuncu) düğmesini seç. **T** iki katman arasında
+  geçiş yapar. Seçili katman dolgulu, diğer katman kesikli çizgiyle görünür. Nokta, bölüm ve fırça düzenlemeleri
+  seçili katmana uygulanır. **Kutular** düğmesi kayıtlı kutuları maskelerin üstünde referans olarak gösterir.
+  Kutuyu sağ tık > **Kutuyu düzenle** ile ayrıca düzeltebilirsin.
+- **Tabak sırası**: fotoğrafta yalnızca seçili tabağın maskesi görünür. **K** tabağı onaylar ve bekleyen sonraki
+  etikete geçer. Maskesi eksikse **K** aynı kutuya poligon çizmeyi başlatır. **A / D** etiketler arasında gezinir.
+  **Tabak yok** ambalaj gibi nesneleri tabak sırasından ve tabak dışa aktarımından çıkarır. Sağdaki listeden
+  etiketi yeniden seçerek bu işareti kaldırabilirsin. **Ctrl+Z** son değişikliği geri alır.
+- **Kontrol**: üstteki durum düğmesi maskesi eksik etiket sayısını, şüphe nedenini veya kontrol durumunu gösterir.
+  Eksik maske varsa bu düğme veya **K**, mevcut kutunun eksik katmanında poligon çizmeyi başlatır.
+  Maskeler tamamsa **K** fotoğrafı kontrol edildi olarak işaretler ve sonrakine geçer.
 - **Filtreler**: "SAM3: şüpheliler" (`supheli` dolu, kontrol edilmemiş), "SAM3: kontrol bekleyenler",
   "SAM3: kontrol edilenler". "Poligonu eksik olanlar" tabağı ya da yemeği boş olanları da gösterir.
 - Bu projede yeni çizilen nesneler de aynı biçimde (`kaynak: "elle"`) kaydedilir.
 - Dışa aktarmada **SAM3 maskesi**: Yemek, Tabak ya da İkisi (yemek maskeleri yemek sınıflarıyla, tabaklar ayrı
-  `tabak` sınıfıyla). Seçilen maskesi boş olan etiket YOLO-seg'e yazılmaz (uyarı verilir). JSON çıktısı her şeyi aynen yazar.
+  `tabak` sınıfıyla). YOLO-seg, maskesi eksik olan etiketleri atlayıp sayılarını bildirir.
+  YOLO detect, kayıtlı kutu koordinatlarını kullanır. JSON çıktısı her şeyi aynen yazar.
 
 Eğitim için: Dışa aktar → YOLO → **Sınıf + seçenek** (`corba_mercimek` …) ve Görev **Segmentasyon (seg)**,
-ya da COCO JSON. Çıkan `yolo/data.yaml` ile `yolo segment train data=.../data.yaml model=yolo11n-seg.pt` doğrudan çalışır. Poligonu olmayan etiket YOLO-seg'e
-kutu dikdörtgeni olarak yazılır ve uyarı verilir.
+ya da COCO JSON. Çıkan `yolo/data.yaml` ile `yolo segment train data=.../data.yaml model=yolo11n-seg.pt` doğrudan çalışır.
+SAM3 katmanları bulunmayan projelerde poligonu olmayan etiket YOLO-seg'e kutu dikdörtgeni olarak yazılır ve uyarı verilir.
 
 ## Sesle seçim
 
