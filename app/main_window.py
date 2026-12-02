@@ -150,7 +150,8 @@ class MainWindow(QMainWindow):
         fl.setContentsMargins(12, 10, 12, 12)
         fl.setSpacing(7)
         prow = QHBoxLayout()
-        prow.addWidget(W.label("Etiketlenen", "small"))
+        self.progress_title = W.label("Etiketlenen", "small")
+        prow.addWidget(self.progress_title)
         prow.addStretch()
         self.progress_label = W.label("", "strong")
         prow.addWidget(self.progress_label)
@@ -158,6 +159,9 @@ class MainWindow(QMainWindow):
         self.progress_bar = QProgressBar()
         self.progress_bar.setTextVisible(False)
         fl.addWidget(self.progress_bar)
+        self.progress_remaining = W.label("", "small")
+        self.progress_remaining.hide()
+        fl.addWidget(self.progress_remaining)
         ll.addWidget(foot)
 
         # ---------- orta: gezinme + çizim satırı + tuval ----------
@@ -1346,8 +1350,7 @@ class MainWindow(QMainWindow):
             self.image_list.addItem(it)
         self.image_list.blockSignals(False)
         self._update_progress(labeled)
-        if query:
-            self.photo_count.setText(f"{self.image_list.count()} / {len(self.images)}")
+        self.photo_count.setText(f"{self.image_list.count()} / {len(self.images)}" if query else str(len(self.images)))
         empty = "Aramayla eşleşen fotoğraf yok" if query else "Bu filtrede fotoğraf yok"
         self.image_list.placeholder = "Fotoğraf ekle veya bırak" if not self.images else empty
         self.image_list.viewport().update()
@@ -1376,13 +1379,20 @@ class MainWindow(QMainWindow):
             self._update_review()
 
     def _update_progress(self, labeled=None):
-        if labeled is None:
-            labeled = sum(1 for i in self.images if self.project.get_boxes(i))
-        total = len(self.images)
-        self.photo_count.setText(str(total))
-        self.progress_label.setText(f"{labeled} / {total}")
+        if self.plate_mode:
+            total = completed = 0
+            for name in self.images:
+                boxes = self.project.get_boxes(name)
+                if boxes:
+                    total += 1
+                    completed += all(S.plate_status(box) != "bekliyor" for box in boxes)
+            self.progress_remaining.setText(f"{total - completed} fotoğraf kaldı")
+        else:
+            total = len(self.images)
+            completed = labeled if labeled is not None else sum(bool(self.project.get_boxes(i)) for i in self.images)
+        self.progress_label.setText(f"{completed} / {total}")
         self.progress_bar.setMaximum(max(1, total))
-        self.progress_bar.setValue(labeled)
+        self.progress_bar.setValue(completed)
 
     def _on_image_selected(self, item, _prev=None):
         if item is None:
@@ -1720,6 +1730,8 @@ class MainWindow(QMainWindow):
         self.box_panel_title.setText("Bu fotoğraftaki tabaklar" if active else "Bu fotoğraftaki etiketler")
         self.food_stats.setVisible(not active)
         self.plate_panel.setVisible(active)
+        self.progress_title.setText("Tamamlanan" if active else "Etiketlenen")
+        self.progress_remaining.setVisible(active)
         self._update_active_label()
         self.btn_prev.setToolTip("Önceki etiket" if active else "Önceki fotoğraf")
         self.btn_next.setToolTip("Sonraki etiket" if active else "Sonraki fotoğraf")
@@ -1743,6 +1755,7 @@ class MainWindow(QMainWindow):
             self.refresh_box_list()
             if 0 <= row < len(self.boxes):
                 self.box_list.setCurrentRow(row)
+        self._update_progress()
         self._update_title()
         self._update_review()
 

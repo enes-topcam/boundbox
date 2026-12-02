@@ -135,6 +135,8 @@ Bu klasörü (fotoğraflar `images/` içinde) **Proje aç** ile açman yeter; bi
   **A / D** etiketler arasında gezinir.
   **Tabak yok** ambalaj gibi nesneleri tabak sırasından ve tabak dışa aktarımından çıkarır. Sağdaki listeden
   etiketi yeniden seçerek bu işareti kaldırabilirsin. **Ctrl+Z** son değişikliği geri alır.
+  Sol alttaki sayaç, proje genelinde kutusu olan fotoğrafların kaçının tamamlandığını ve kaçının kaldığını gösterir.
+  Fotoğraftaki her etiket onaylandığında veya **Tabak yok** olarak işaretlendiğinde fotoğraf tamamlanır.
 - **Kontrol**: üstteki durum düğmesi maskesi eksik etiket sayısını, şüphe nedenini veya kontrol durumunu gösterir.
   Eksik maske varsa bu düğme veya **K**, mevcut kutunun eksik katmanında poligon çizmeyi başlatır.
   Maskeler tamamsa **K** fotoğrafı kontrol edildi olarak işaretler ve sonrakine geçer.
